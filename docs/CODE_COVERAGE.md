@@ -45,7 +45,7 @@ Coverage is measured with JaCoCo and **enforced**: `./gradlew check` fails below
 * **`MainTest`** — Clikt option parsing through the `test()` helper, plus real transports: a stdio session over pipes
   and a Streamable HTTP session on an ephemeral port behind the guard.
 * **`HttpRuntimeTest`** — the `--http` runtime on a real socket, driving the protocol by hand where the SDK client
-  would hide the behaviour: the session cap (oldest closed and answered `404`, sessionless strays never evicting a
+  would hide the behaviour: the session cap (least recently used closed and answered `404`, a session with a call in progress passed over, sessionless strays never evicting a
   live session, `DELETE` releasing at once, an evicted legacy stream ending), an update notice dropped when the client's stream opens late and delivered within the grace
   period, `insightvm_server_info` answering either way, a chunked body over 4 MiB refused on both transports (the
   guard sees no `Content-Length`, so this pins the SDK's own limit), and an allow-listed browser origin reaching a
@@ -55,6 +55,8 @@ Coverage is measured with JaCoCo and **enforced**: `./gradlew check` fails below
 * **`Rapid7ClientTest`, `TlsSupportTest`, `ConfigTest`, `ResponseSanitizerTest`, `ArgumentBinderTest`, `CatalogTest`,
   `McpServerFactoryTest`** — focused unit tests for each component; HTTP is stubbed with Ktor `MockEngine` through the
   `Rapid7Client(consoleEngine, cloudEngine)` seam.
+* **`UpdateRunTest`** — the update is installed without any client, once per process, reported to every session, and
+  settled before a stdio server exits.
 * **`UpdateCheckerTest`, `UpdateInstallerTest`, `UpdateNotificationTest`** — the self-update refusal suite, ported.
 * **`ResultBudgetTest`** — one test per rung of the degradation ladder, plus the error floor, the sample floor, the
   parse ceiling, the never-trim keys, surrogate safety and the "no notice on the happy path" invariant that the 343

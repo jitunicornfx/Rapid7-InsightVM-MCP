@@ -1,6 +1,7 @@
 package com.jitunicornfx.insightvm.mcp
 
 import com.jitunicornfx.insightvm.mcp.catalog.ApiFamily
+import com.jitunicornfx.insightvm.mcp.catalog.PagingDefaults
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -117,6 +118,39 @@ class ConfigTest {
         assertEquals("http://mock.local/vm", Config.fromEnv(env + (Config.ENV_ALLOW_HTTP to "1")).cloud!!.baseUrl)
     }
 
+    /**
+     * Regression: the override got only a scheme check, so embedded credentials reached the startup log
+     * and insightvm_server_info, and a query or a trailing CR broke every request URL.
+     */
+    @Test
+    fun `cloud base url override is normalised, and refused without echoing it when it cannot work`() {
+        fun base(value: String) = Config.fromEnv(mapOf(Config.ENV_API_KEY to "k", Config.ENV_CLOUD_BASE_URL to value)).cloud!!.baseUrl
+        assertEquals("https://proxy.example/vm", base("https://proxy.example/vm\r"))
+        assertEquals("https://proxy.example/vm", base("  https://proxy.example/vm/ "))
+        assertEquals("https://proxy.example:8443/a/vm", base("https://proxy.example:8443/a/vm"))
+        assertEquals("https://proxy.example", base("https://proxy.example"), "the scheme's default port, not the console's")
+
+        val refused = mapOf(
+            "https://svc:hunter2@proxy.example/vm" to "credentials",
+            "https://proxy.example/hunter2?x=1" to "query string",
+            "https://proxy.example/hunter2?" to "query string",
+            "https://proxy.example/hunter2#frag" to "fragment",
+            "https://" to "host",
+            "https:///hunter2" to "host",
+            "hunter2.example/vm" to "host",
+            "https://proxy.example/hun\rter2" to "control characters",
+            "https://proxy.example/hun ter2" to "whitespace",
+            "https://hunter2.example:notaport/vm" to "not a valid URL",
+            "ftp://hunter2.example/vm" to "must use https",
+        )
+        for ((value, reason) in refused) {
+            val e = assertFailsWith<IllegalArgumentException>(value) { base(value) }
+            assertContains(e.message!!, Config.ENV_CLOUD_BASE_URL)
+            assertContains(e.message!!, reason)
+            assertFalse(e.message!!.contains("hun"), e.message)
+        }
+    }
+
     @Test
     fun `console optional settings`() {
         val c = Config.fromEnv(
@@ -167,11 +201,11 @@ class ConfigTest {
         fun chars(value: String?) =
             Config.fromEnv(cloudEnv + (if (value == null) emptyMap() else mapOf(Config.ENV_MAX_RESULT_CHARS to value))).maxResultChars
         assertEquals(Config.DEFAULT_MAX_RESULT_CHARS, chars(null))
-        assertEquals(Config.DEFAULT_MAX_RESULT_CHARS, chars("abc"))
         assertEquals(Config.DEFAULT_MAX_RESULT_CHARS, chars("0"))
         assertEquals(Config.DEFAULT_MAX_RESULT_CHARS, chars("-5"))
         assertEquals(Config.MIN_MAX_RESULT_CHARS, chars("1"), "a tiny value clamps up to something diagnostic")
         assertEquals(Config.MAX_MAX_RESULT_CHARS, chars("99999999"), "there is no unlimited value")
+        assertEquals(Config.MAX_MAX_RESULT_CHARS, chars("99999999999"), "nor does one past the Int range revert to the default")
         assertEquals(50_000, chars("50000"))
     }
 
@@ -187,10 +221,67 @@ class ConfigTest {
     }
 
     @Test
-    fun `invalid numeric settings fall back to defaults`() {
-        val c = Config.fromEnv(cloudEnv + mapOf(Config.ENV_TIMEOUT_MS to "-5", Config.ENV_MAX_RESPONSE_BYTES to "abc"))
-        assertEquals(Config.DEFAULT_TIMEOUT_MS, c.requestTimeoutMillis)
-        assertEquals(Config.DEFAULT_MAX_RESPONSE_BYTES, c.maxResponseBytes)
+    fun `zero and negative numeric settings fall back to defaults`() {
+        for (value in listOf("0", "-5", " ")) {
+            val c = Config.fromEnv(
+                cloudEnv + listOf(Config.ENV_TIMEOUT_MS, Config.ENV_MAX_RESPONSE_BYTES, Config.ENV_DEFAULT_PAGE_SIZE).associateWith { value },
+            )
+            assertEquals(Config.DEFAULT_TIMEOUT_MS, c.requestTimeoutMillis)
+            assertEquals(Config.DEFAULT_MAX_RESPONSE_BYTES, c.maxResponseBytes)
+            assertEquals(PagingDefaults.DEFAULT_PAGE_SIZE, c.defaultPageSize)
+        }
+    }
+
+    /** The most OkHttp accepts. A number too large for a Long must not become Ktor's "no timeout". */
+    @Test
+    fun `an oversized timeout is clamped, never switched off`() {
+        for (value in listOf("2147483648", "9223372036854775807", "99999999999999999999")) {
+            assertEquals(Int.MAX_VALUE.toLong(), Config.fromEnv(cloudEnv + (Config.ENV_TIMEOUT_MS to value)).requestTimeoutMillis)
+        }
+    }
+
+    /** Regression: `1h` and `50,000` used to select the default without a word, in either direction. */
+    @Test
+    fun `a numeric setting that is not a whole number fails startup and names only the variable`() {
+        val numeric = listOf(
+            Config.ENV_TIMEOUT_MS, Config.ENV_MAX_RESPONSE_BYTES, Config.ENV_MAX_RESULT_CHARS,
+            Config.ENV_DEFAULT_PAGE_SIZE, Config.ENV_SPOOL_RETENTION_HOURS,
+        )
+        for (name in numeric) for (value in listOf("abc", "1h", "50,000", "1.5", "1 000")) {
+            val e = assertFailsWith<IllegalArgumentException>("$name=$value") { Config.fromEnv(cloudEnv + (name to value)) }
+            assertEquals("$name must be a whole number, in digits only.", e.message)
+        }
+        // The CR a CRLF env file leaves behind is not a typo.
+        assertEquals(1500, Config.fromEnv(cloudEnv + (Config.ENV_TIMEOUT_MS to " 1500\r")).requestTimeoutMillis)
+        // Out of range still clamps, past the Long range too.
+        val huge = "9".repeat(30)
+        assertEquals(PagingDefaults.MAX_PAGE_SIZE, Config.fromEnv(cloudEnv + (Config.ENV_DEFAULT_PAGE_SIZE to huge)).defaultPageSize)
+        assertEquals(Config.MAX_RESPONSE_BYTES_CEILING, Config.fromEnv(cloudEnv + (Config.ENV_MAX_RESPONSE_BYTES to huge)).maxResponseBytes)
+    }
+
+    @Test
+    fun `spool retention keeps zero as never sweep and refuses a negative`() {
+        fun hours(value: String) = Config.fromEnv(cloudEnv + (Config.ENV_SPOOL_RETENTION_HOURS to value)).spoolRetentionHours
+        assertEquals(Config.DEFAULT_SPOOL_RETENTION_HOURS, hours(""))
+        assertEquals(0, hours("0"))
+        assertEquals(1, hours("1"))
+        assertEquals(Int.MAX_VALUE, hours("99999999999"), "asking for longer never shortens it to the default")
+        val e = assertFailsWith<IllegalArgumentException> { hours("-1") }
+        assertContains(e.message!!, Config.ENV_SPOOL_RETENTION_HOURS)
+    }
+
+    /** Regression: `,` parsed to an empty set, which means no filter, so every tag's tools were registered. */
+    @Test
+    fun `a tag list of separators alone fails startup`() {
+        for (name in listOf(Config.ENV_TAGS, Config.ENV_EXCLUDE_TAGS)) {
+            for (value in listOf(",", " , ,")) {
+                val e = assertFailsWith<IllegalArgumentException>("$name='$value'") { Config.fromEnv(cloudEnv + (name to value)) }
+                assertContains(e.message!!, name)
+            }
+            val blank = Config.fromEnv(cloudEnv + (name to "  ")).filter
+            assertEquals(emptySet(), blank.tags + blank.excludeTags, "blank is unset")
+        }
+        assertEquals(setOf("Site"), Config.fromEnv(cloudEnv + (Config.ENV_TAGS to ",Site,")).filter.tags)
     }
 
     @Test

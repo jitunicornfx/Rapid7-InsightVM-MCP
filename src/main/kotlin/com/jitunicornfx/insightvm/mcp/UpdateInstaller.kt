@@ -9,8 +9,10 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.utils.io.core.remaining
 import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -46,7 +48,8 @@ import java.util.zip.ZipFile
  *    releases endpoint is public, so this uses its own unauthenticated client.
  *  - **The payload must be a real JAR** containing this server's entry point before it replaces
  *    anything, so a valid-hash-but-wrong-artifact swap cannot brick the install.
- *  - **Nothing throws.** Every failure degrades to an [Outcome] describing what happened.
+ *  - **Nothing throws.** Every failure degrades to an [Outcome] describing what happened. Only the
+ *    caller's own cancellation is passed on.
  *
  * ## Residual risk (deliberately documented, not solved here)
  *
@@ -170,8 +173,12 @@ object UpdateInstaller {
      * Within one JVM a second attempt on a held file throws OverlappingFileLockException rather than
      * returning null; both mean somebody else has it. Only exception CLASS names reach
      * [LockResult.Unavailable], because the messages carry filesystem paths.
+     *
+     * Inline so that [install] can suspend inside [block]: a FileLock belongs to the JVM, not to a
+     * thread, so resuming on another one is fine. Cancellation is the caller's, not a failure of the
+     * block, so it is rethrown; the lock is released on the way out.
      */
-    private fun <T> withExclusiveLock(lockFile: File, block: () -> T): LockResult<T> {
+    private inline fun <T> withExclusiveLock(lockFile: File, block: () -> T): LockResult<T> {
         val file = try {
             RandomAccessFile(lockFile, "rw")
         } catch (e: Exception) {
@@ -193,6 +200,8 @@ object UpdateInstaller {
                 lock.use {
                     try {
                         LockResult.Acquired(block())
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         LockResult.Unavailable("unexpected ${e::class.simpleName} while holding ${lockFile.name}")
                     }
@@ -208,7 +217,7 @@ object UpdateInstaller {
      * starts one JVM per MCP client from the same JAR path, so an in-process flag cannot serialise
      * them. Everything from download through swap runs inside this lock.
      */
-    internal fun <T> withInstallLock(target: File, block: () -> T): LockResult<T> {
+    internal inline fun <T> withInstallLock(target: File, block: () -> T): LockResult<T> {
         return withExclusiveLock(sidecar(target, LOCK_SUFFIX), block)
         // The sidecar is deliberately NEVER deleted — not here, not by cleanupStaleArtifacts.
         //
@@ -375,6 +384,19 @@ object UpdateInstaller {
         return file.takeIf { it.isFile && it.name.endsWith(".jar", ignoreCase = true) }
     }
 
+    /** SHA-256 of the JAR this process started from; see [recordStartupJar]. */
+    private val startupSha256 = AtomicReference<String?>(null)
+
+    /**
+     * Remember what [target] holds as this server starts. The release check compares versions with the
+     * code that is RUNNING, so its answer says nothing about a JAR that somebody has put in place
+     * since; [install] uses this to leave such a JAR alone. Call it once, at startup, after
+     * [holdRunningLock], which waits out a rewrite in progress.
+     */
+    internal fun recordStartupJar(target: File) {
+        startupSha256.set(sha256Of(target))
+    }
+
     /** Hex-encode a digest for comparison against GitHub's `sha256:` value. */
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
@@ -395,7 +417,8 @@ object UpdateInstaller {
      * Download [asset], following GitHub's CDN redirect by hand with a host allow-list at every hop,
      * and write it to [destination]. Returns the SHA-256 of the bytes actually written, or null on
      * any failure. The stream is hashed and size-capped as it is written, so an over-long or
-     * truncated response never reaches the verification step with a passing digest.
+     * truncated response never reaches the verification step with a passing digest. Cancelling the
+     * caller stops the transfer, and is rethrown rather than reported as a failed download.
      */
     internal suspend fun downloadTo(
         asset: UpdateChecker.ReleaseAsset,
@@ -434,7 +457,10 @@ object UpdateInstaller {
             }
             @Suppress("UNREACHABLE_CODE") null
         }
-    }.getOrNull()
+    }.getOrElse {
+        currentCoroutineContext().ensureActive()
+        null
+    }
 
     /** What one request in the redirect chain turned out to be, carried out of `execute { }`. */
     private sealed interface Hop {
@@ -462,6 +488,8 @@ object UpdateInstaller {
         destination.outputStream().buffered().use { out ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
+                // A read that finds bytes waiting does not suspend, so it would not notice a cancel.
+                currentCoroutineContext().ensureActive()
                 val read = channel.readAvailable(buffer, 0, buffer.size)
                 if (read == -1) break
                 if (read == 0) continue
@@ -567,6 +595,12 @@ object UpdateInstaller {
             return false
         }
 
+        // Said BEFORE the truncating open: a client that kills this process during the write leaves a JAR
+        // that cannot start, and so cannot say afterwards where the good copy is.
+        System.err.println(
+            "[insightvm-mcp] Writing the update into ${target.absolutePath}. If this is interrupted and the server " +
+                "no longer starts, copy ${backup.absolutePath} over it.",
+        )
         val wrote = writeOver(staged, target)
         // Trust nothing: confirm the bytes now on disk are exactly what was verified.
         if (wrote && sha256Of(target) == expectedSha256) {
@@ -593,14 +627,26 @@ object UpdateInstaller {
     /**
      * Download, verify and install [result]'s asset over the running JAR.
      *
-     * Returns an [Outcome] describing what happened; never throws. When the target cannot be
-     * replaced while running (Windows), the verified download is left staged and
-     * [installStagedAtShutdown] completes the swap as the JVM exits.
+     * Returns an [Outcome] describing what happened; it throws only when the caller is cancelled, which
+     * stops the download and deletes what was fetched. When the target cannot be replaced while running
+     * (Windows), the verified download is left staged and [installStagedAtShutdown] completes the swap
+     * as the JVM exits.
+     *
+     * [onStaged] takes over a staged update. It is called here, not left to the caller, because a
+     * cancelled caller never receives the return value: the verified stage would stay on disk with
+     * nobody to apply it.
+     *
+     * [startedFromSha256] is what the target held when this server started. If it holds something else
+     * by now, the target is left alone: the release found by an old check may be older than what is
+     * there. When it is null (nothing was recorded, or the JAR could not be read at startup) only
+     * changes made after this call are noticed.
      */
     suspend fun install(
         result: UpdateChecker.Result,
         engine: HttpClientEngine? = null,
         targetJar: File? = runningJar(),
+        startedFromSha256: String? = startupSha256.get(),
+        onStaged: (Outcome.Staged) -> Unit = {},
     ): Outcome = withContext(Dispatchers.IO) {
         val version = result.latestVersion ?: return@withContext Outcome.Skipped
         val asset = result.asset
@@ -615,6 +661,12 @@ object UpdateInstaller {
             // and the shutdown swap refuses to write over anything else; see installStagedAtShutdown.
             val targetSha256 = sha256Of(target)
                 ?: return@withInstallLock Outcome.Failed("could not read ${target.name}, so an update cannot be checked against it")
+            // Another server started from this JAR has already installed this very release.
+            if (targetSha256.equals(asset.sha256, ignoreCase = true)) {
+                return@withInstallLock Outcome.Installed(version, target.absolutePath)
+            }
+            val changed = Outcome.Failed("${target.name} was replaced since this server started, so it was left alone; restart the server to run it")
+            if (startedFromSha256 != null && targetSha256 != startedFromSha256) return@withInstallLock changed
             // A unique staging file, created exclusively: two processes can never share one, and a
             // pre-existing file left by someone else is never adopted or deleted.
             val stagedPath = runCatching {
@@ -622,34 +674,42 @@ object UpdateInstaller {
             }.getOrNull() ?: return@withInstallLock Outcome.Failed("could not create a staging file next to ${target.name}")
             val staged = stagedPath.toFile()
 
-            fun fail(reason: String): Outcome {
-                runCatching { staged.delete() }
-                return Outcome.Failed(reason)
-            }
+            // Every way out but a handover deletes the stage, cancellation included.
+            var handedOver = false
+            try {
+                val streamedDigest = downloadTo(asset, staged, engine)
+                    ?: return@withInstallLock Outcome.Failed("download of $version failed or exceeded its advertised size")
 
-            val streamedDigest = runBlocking { downloadTo(asset, staged, engine) }
-                ?: return@withInstallLock fail("download of $version failed or exceeded its advertised size")
+                // Nothing below suspends, so a download that got this far is seen through to its end.
+                //
+                // Two checks, deliberately: the streamed digest catches a tampered/truncated transfer,
+                // and re-hashing the file catches anything that touched it after it was written. The
+                // value that authorises the swap is always computed from the bytes on disk.
+                if (!streamedDigest.equals(asset.sha256, ignoreCase = true)) {
+                    return@withInstallLock Outcome.Failed("SHA-256 mismatch for $version — refusing to install")
+                }
+                val onDisk = sha256Of(staged)
+                if (onDisk == null || !onDisk.equals(asset.sha256, ignoreCase = true)) {
+                    return@withInstallLock Outcome.Failed("staged $version does not match its published SHA-256 — refusing to install")
+                }
+                if (!looksLikeServerJar(staged)) {
+                    return@withInstallLock Outcome.Failed("downloaded $version is not a valid server JAR — refusing to install")
+                }
+                // The download can take minutes, and an operator copying a JAR in takes no lock.
+                if (sha256Of(target) != targetSha256) return@withInstallLock changed
 
-            // Two checks, deliberately: the streamed digest catches a tampered/truncated transfer,
-            // and re-hashing the file catches anything that touched it after it was written. The
-            // value that authorises the swap is always computed from the bytes on disk.
-            if (!streamedDigest.equals(asset.sha256, ignoreCase = true)) {
-                return@withInstallLock fail("SHA-256 mismatch for $version — refusing to install")
-            }
-            val onDisk = sha256Of(staged)
-            if (onDisk == null || !onDisk.equals(asset.sha256, ignoreCase = true)) {
-                return@withInstallLock fail("staged $version does not match its published SHA-256 — refusing to install")
-            }
-            if (!looksLikeServerJar(staged)) {
-                return@withInstallLock fail("downloaded $version is not a valid server JAR — refusing to install")
-            }
-
-            // Only the verified bytes change hands, never createTempFile's owner-only mode.
-            matchTargetPermissions(staged, target)
-            if (tryAtomicSwap(staged, target)) {
-                Outcome.Installed(version, target.absolutePath)
-            } else {
-                Outcome.Staged(version, staged.absolutePath, asset.sha256, targetSha256)
+                // Only the verified bytes change hands, never createTempFile's owner-only mode.
+                matchTargetPermissions(staged, target)
+                if (tryAtomicSwap(staged, target)) {
+                    Outcome.Installed(version, target.absolutePath)
+                } else {
+                    Outcome.Staged(version, staged.absolutePath, asset.sha256, targetSha256).also {
+                        onStaged(it)
+                        handedOver = true
+                    }
+                }
+            } finally {
+                if (!handedOver) runCatching { staged.delete() }
             }
         }
         when (locked) {

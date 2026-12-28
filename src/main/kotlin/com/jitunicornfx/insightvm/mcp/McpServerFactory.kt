@@ -132,9 +132,7 @@ suspend fun Server.notifyUpdateInstalled(session: ServerSession, outcome: Update
             LoggingLevel.Info to "Version ${outcome.version} has been installed. Restart the server to run it."
 
         is UpdateInstaller.Outcome.Staged ->
-            LoggingLevel.Info to
-                "Version ${outcome.version} has been downloaded and verified, and will be applied " +
-                "when this server exits. Restart the server to run it."
+            LoggingLevel.Info to stagedMessage(outcome.version)
 
         is UpdateInstaller.Outcome.Failed ->
             LoggingLevel.Warning to "Automatic update did not complete: ${outcome.reason}"

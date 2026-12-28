@@ -29,13 +29,13 @@ Everything is configured through environment variables. Configure one or both AP
 | `INSIGHTVM_CONSOLE_INSECURE_TLS` | | `0` | `1` disables TLS verification for the console (lab use only; logged loudly) |
 | `INSIGHTVM_API_KEY` | cloud | — | Insight Platform API key |
 | `INSIGHTVM_REGION` | | `us` | `us`, `us2`, `us3`, `eu`, `ca`, `au`, `ap`, `aps2`, `me1` |
-| `INSIGHTVM_CLOUD_BASE_URL` | | regional | Override the cloud base URL (must be `https`) |
+| `INSIGHTVM_CLOUD_BASE_URL` | | regional | Override the cloud base URL. Must be `https`; a path prefix such as `/vm` is kept, and credentials, a query or a fragment are refused |
 | `INSIGHTVM_MCP_AUTH_TOKEN` | http | — | Bearer token for `--http`; **mandatory, and at least 32 characters, when binding a non-loopback address** (e.g. `openssl rand -hex 32`). A shorter one on loopback is warned about |
 | `INSIGHTVM_HTTP_ALLOWED_ORIGINS` | | none | Comma-separated browser origins allowed in `--http` mode (`*` is ignored) |
 | `INSIGHTVM_READ_ONLY` | | `0` | Register only read-only tools: every `GET`, plus the five query-only POST searches. The export tool is removed too |
 | `INSIGHTVM_TAGS` / `INSIGHTVM_EXCLUDE_TAGS` | | all | Comma-separated API tags to include / hide |
 | `INSIGHTVM_ALLOW_ADMIN_COMMANDS` | | `0` | Register `execute_command` (arbitrary console command execution) |
-| `INSIGHTVM_ALLOW_SECRET_TOOLS` | | `0` | Register the six tools that return or set authentication secrets: a user's 2FA seed (read, regenerate, set) or password, and the scan-engine pairing secret (read, create). Off by default, `--read-only` included |
+| `INSIGHTVM_ALLOW_SECRET_TOOLS` | | `0` | Register the six tools that return or set authentication secrets: a user's 2FA seed (read, regenerate, set) or password, and the scan-engine pairing secret (read, create). Off by default, `--read-only` included. `create_user` and `update_user` also accept a password and do not need this |
 | `INSIGHTVM_ALLOW_HTTP` | | `0` | Permit cleartext `http://` API URLs (lab use only) |
 | `INSIGHTVM_TIMEOUT_MS` | | `60000` | Per-request timeout |
 | `INSIGHTVM_MAX_RESULT_CHARS` | | `200000` | Characters of API data one tool result may carry (~50k tokens). See [Large results](#large-results) |
@@ -43,12 +43,15 @@ Everything is configured through environment variables. Configure one or both AP
 | `INSIGHTVM_KEEP_RECORD_LINKS` | | `0` | `1` keeps the per-record HATEOAS `links` that are stripped by default |
 | `INSIGHTVM_DEFAULT_PAGE_SIZE` | | `100` | `size` injected when a paged tool is called without one (clamped to 500) |
 | `INSIGHTVM_SPOOL_DIR` | | `~/.rapid7-insightvm-mcp/spool` | Where `insightvm_export_to_file` writes. On POSIX an existing directory must be owned by the server's account and not group- or world-writable |
-| `INSIGHTVM_SPOOL_RETENTION_HOURS` | | `24` | Exported files older than this are swept at startup; `0` never sweeps |
+| `INSIGHTVM_SPOOL_RETENTION_HOURS` | | `24` | Exported files older than this are swept at startup, when an export starts or a binary payload arrives, and hourly in `--http` mode; `0` never sweeps |
 | `INSIGHTVM_DISABLE_EXPORT` | | `0` | `1` removes `insightvm_export_to_file`, the only tool that writes to disk |
 | `INSIGHTVM_DISABLE_UPDATE_CHECK` / `INSIGHTVM_DISABLE_AUTO_UPDATE` | | `0` | Update behaviour (see below) |
 
 On/off variables accept `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`, in any case. Any other value stops the
-server at startup, so a typo such as `INSIGHTVM_READ_ONLY=y` cannot leave a safety flag off. `INSIGHTVM_API_KEY`,
+server at startup, so a typo such as `INSIGHTVM_READ_ONLY=y` cannot leave a safety flag off. The numeric variables
+take a whole number in digits only: `1h` or `50,000` stops the server, a number past a limit is clamped to it, and `0`
+or a negative number means the default, except that a retention of `0` never sweeps and a negative one is refused. A tag
+list that holds only commas is refused too. `INSIGHTVM_API_KEY`,
 `INSIGHTVM_CONSOLE_2FA_TOKEN` and `INSIGHTVM_MCP_AUTH_TOKEN` are trimmed of surrounding whitespace. If what remains
 contains a space or any character outside printable ASCII, the server does not start; the error names the variable
 but never shows the value.
@@ -58,16 +61,25 @@ See [`.env.example`](.env.example) for a template.
 ## Build
 
 ```powershell
-.\gradlew.bat clean check shadowJar
+.\gradlew.bat clean releaseJar
 ```
 
 ```bash
-./gradlew clean check shadowJar
+./gradlew clean releaseJar
 ```
 
 The runnable JAR is **`build/libs/rapid7-insightvm-mcp-0.3.1-all.jar`** (≈20 MB, all dependencies bundled). The
 `-thin.jar` next to it contains only this project's classes and cannot be run (`no main manifest attribute`).
-`check` runs the tests, enforces 90 % line coverage and verifies the catalog matches `specs/`.
+`releaseJar` is the way to build a release: it runs `check`, then `shadowJar`. `check` runs the tests, enforces 90 % line
+coverage and, where `specs/` is present, verifies the catalog matches it. `./gradlew shadowJar` alone builds the same
+JAR without the tests, for quick local use. The build compiles against the Java 21 API whatever JDK runs it.
+
+The Gradle distribution and every dependency are checked against recorded SHA-256 sums. After changing a version, record
+the new ones and review the diff. Use an empty Gradle home, because files already in the cache are not all recorded:
+
+```bash
+./gradlew -g build/clean-gradle-home testClasses shadowJar --write-verification-metadata sha256
+```
 
 ## Run
 
@@ -82,7 +94,7 @@ java -jar build/libs/rapid7-insightvm-mcp-0.3.1-all.jar --http --host 127.0.0.1 
 | Switch | Purpose |
 |---|---|
 | `--stdio` / `--http` | Transport (default `--stdio`) |
-| `--host`, `--port` | HTTP bind address and port (default `127.0.0.1:3072`) |
+| `--host`, `--port` | HTTP bind address and port (default `127.0.0.1:3072`). The listener has no TLS: on any other address the token and the data cross the network in cleartext, so put a TLS-terminating proxy or a tunnel in front of it |
 | `--read-only` | Only read-only tools: every `GET`, plus the five query-only POST searches (`find_assets`, `sonar_query_search` and the three cloud searches) |
 | `--tags Site,Asset` / `--exclude-tags User` | Filter by API tag (repeatable) |
 | `--api console\|cloud\|both` | Which configured family to expose |
@@ -94,7 +106,7 @@ java -jar build/libs/rapid7-insightvm-mcp-0.3.1-all.jar --http --host 127.0.0.1 
 Command-line flags can only tighten what the environment allows; `--allow-admin-commands` and `--allow-secret-tools`
 are the two explicit exceptions. If the filters leave no API tool at all, the server stops at startup and lists the
 valid tags. A tag, excluded tag or glob that matches nothing is reported on stderr as a warning, and so is a glob
-that names only secret tools while they are gated.
+that names only tools behind a closed gate (`execute_command`, the secret tools). A value of only commas stops the server.
 
 ### Use with Claude Desktop
 
@@ -190,15 +202,18 @@ insightvm_export_to_file({
 })
 ```
 
-It never takes a path: files are named by the server inside `INSIGHTVM_SPOOL_DIR` and swept after
-`INSIGHTVM_SPOOL_RETENTION_HOURS`. A spool directory the server creates is private to its account (on Windows, an
+It never takes a path: files are named by the server inside `INSIGHTVM_SPOOL_DIR` and swept once
+older than `INSIGHTVM_SPOOL_RETENTION_HOURS`. A spool directory the server creates is private to its account (on
+Windows, an
 access list naming only that account), except that a server run elevated on Windows gives it its parent's ACL, and
 says so on stderr; one that already existed is never changed. Each run is bounded by
 pages, records, bytes and wall-clock: a page that would overrun the time budget is abandoned rather than waited for,
 and the byte cap is lowered so a run stops at the 256 MiB the volume keeps free. A run stopped by a cap returns a
 resume token plus the partial file. Pages are written whole (so `max_records` stops at
 the first page boundary at or after it), and the token names the first page not yet written, with the `page_size`
-to resume at. Pages default to 500 records, the API's maximum. A page over `INSIGHTVM_MAX_RESPONSE_BYTES` is retried
+to resume at. A page that fails while it is being written is taken back out of the file, so that stays true. A resume
+argument of the wrong kind for the tool is refused rather than ignored. Pages default to 500 records, the API's
+maximum. A page over `INSIGHTVM_MAX_RESPONSE_BYTES` is retried
 at a smaller size by page-numbered tools; a cursor run stops and says which cap it hit. A `.manifest.json` sidecar
 records the query and the outcome. Binary payloads (`get_logs`, `download_report`) spill to the same directory
 instead of being inlined as base64. Set `INSIGHTVM_DISABLE_EXPORT=1` for a deployment that must never write to disk;
@@ -268,14 +283,17 @@ Summarised here; details and residual risks in [docs/SECURITY.md](docs/SECURITY.
   could not be sent as a header stops the server at startup, before a library error could quote it to the model.
 * **HTTP transport** — bearer token (required off-loopback, constant-time compare, brute-force throttle), `Host`/`Origin`
   checks against DNS rebinding, default-deny CORS, 4 MiB request cap (chunked bodies included). At most 32 sessions
-  are kept: beyond that one that never initialized is closed first, otherwise the oldest, whose client gets `404` (or
-  sees its SSE stream end) and initializes again.
+  are kept: beyond that one that never initialized is closed first, otherwise the least recently used,
+  passing over sessions with a request in progress; its client gets `404` (or sees its SSE stream end) and
+  initializes again. The listener itself has no TLS; off loopback, put a TLS-terminating proxy in front of it.
 * **Dangerous operations** — `execute_command` is unregistered unless `--allow-admin-commands` *and* then requires
   `confirm="EXECUTE"`; every mutation that is not purely additive is flagged `destructiveHint`, including list
   replacements, status changes and credential resets; `--read-only` removes every mutation.
 * **Secrets** — the six tools that return or set an authentication secret (`get_two_factor_authentication_key` returns
   any user's TOTP seed, `get_current_shared_secret` the engine pairing secret) are unregistered unless
-  `--allow-secret-tools`, even under `--read-only`, and the export tool refuses them even then.
+  `--allow-secret-tools`, even under `--read-only`, and the export tool refuses them even then. This does not stop
+  password setting: `update_user` and `create_user` accept a password and are registered by default. See
+  [docs/SECURITY.md](docs/SECURITY.md#dangerous-operations) for how to remove them.
 * **TLS** — strict by default; trust a private CA, or pin the console's own self-signed certificate, with
   `INSIGHTVM_CONSOLE_CA_CERT`. A pinned certificate is accepted whatever host name or IP address the URL uses, so a
   console reached by IP does not need `INSECURE_TLS`, which is explicit and loud.
@@ -300,20 +318,24 @@ log, so that is the first place to look:
 | `Configuration error: …` | Missing/invalid `INSIGHTVM_*` variable, or filters that select no tool — the message names it |
 | `Refusing to listen on …` | `--http` on a non-loopback address without `INSIGHTVM_MCP_AUTH_TOKEN`, or with one shorter than 32 characters |
 | console tools return HTTP 401 a minute or so after start | `INSIGHTVM_CONSOLE_2FA_TOKEN` is a time-based code; use an account without 2FA |
+| `Invalid or corrupt jarfile` after an update on Windows | The server was killed while writing the update into its JAR; copy `<jar>.bak` over `<jar>` |
 | banner printed, then nothing | Normal for stdio: the server is waiting for the client's `initialize` |
 
 ## Updates
 
 On start the server checks GitHub for a newer release (set `INSIGHTVM_DISABLE_UPDATE_CHECK=1` in air-gapped environments)
 and, unless `INSIGHTVM_DISABLE_AUTO_UPDATE=1` / `--no-auto-update`, downloads and verifies (SHA-256, size, entry point)
-the new JAR and installs it:
+the new JAR and installs it, whether or not a client has connected:
 
 * **Linux and macOS** — the JAR is replaced at once. The running server keeps the file it started from; the next start
   runs the new release.
 * **Windows** — a running JAR cannot be replaced, so the update is staged beside it and written into it as the server
   exits. It is written only if no other server is still running from the same JAR (stdio clients each start their
   own) and the JAR is still the one the update was staged for; otherwise the staged copy is discarded and a later
-  start fetches the update again.
+  start fetches the update again. To get the update, close every client that uses the JAR, not just one. If a client
+  kills the server during that write and it no longer starts, copy `<jar>.bak` over `<jar>`; the log names both files.
+
+If the JAR was replaced after this server started, by you or by another server, the update leaves it alone.
 
 Two empty files beside the JAR, `<jar>.update.lock` and `<jar>.running`, are the locks that coordinate this between
 servers; they are left in place on purpose.
@@ -330,6 +352,9 @@ latest release, and whether an update is available, downloaded and waiting for t
 ./gradlew test jacocoTestReport      # tests + coverage (build/reports/jacoco/test/html)
 ./gradlew run --args="--stdio"       # dev loop
 ```
+
+CI (`.github/workflows/ci.yml`) runs `check` and `shadowJar` on Linux and Windows with Java 21, and on Linux with
+Java 25. It has no `specs/`, so run `check` locally with the documents in place after changing the generator.
 
 See [docs/CATALOG.md](docs/CATALOG.md) for the generator's rules and [docs/CODE_COVERAGE.md](docs/CODE_COVERAGE.md) for the
 coverage gate.

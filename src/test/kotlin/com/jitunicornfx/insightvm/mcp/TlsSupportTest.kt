@@ -1,5 +1,9 @@
 package com.jitunicornfx.insightvm.mcp
 
+import com.jitunicornfx.insightvm.mcp.catalog.ApiFamily
+import com.jitunicornfx.insightvm.mcp.testutil.testConfig
+import io.ktor.http.HttpMethod
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -166,6 +170,27 @@ class TlsSupportTest {
                 assertEquals(200, get(selfPem, "console.invalid", server.port))
                 // A different self-signed certificate is refused by the trust manager, before any host check.
                 assertFailsWith<SSLHandshakeException> { get(Path.of(pemPath), "127.0.0.1", server.port) }
+            }
+        }
+    }
+
+    /** Reads and writes use separate clients, so each has to be shown to trust, and to refuse, the same certificates. */
+    @Test
+    fun `the API client applies the console's TLS trust to reads and writes alike`() {
+        withKeys(listOf("self")) { keys, dir ->
+            val selfPem = dir.resolve("self.pem").apply { writeText(pemOf(keys.getCertificate("self"))) }
+            LoopbackTlsServer(keys, "self").use { server ->
+                fun client(caCert: String) = Rapid7Client(
+                    testConfig(console = ConsoleConfig("https://127.0.0.1:${server.port}", "u", "p", caCertPath = caCert)),
+                )
+                for (method in listOf(HttpMethod.Get, HttpMethod.Post)) {
+                    client(selfPem.toString()).use {
+                        assertEquals(200, runBlocking { it.request(ApiFamily.CONSOLE, method, "/x").status })
+                    }
+                    client(pemPath).use {
+                        assertFailsWith<SSLHandshakeException> { runBlocking { it.request(ApiFamily.CONSOLE, method, "/x") } }
+                    }
+                }
             }
         }
     }

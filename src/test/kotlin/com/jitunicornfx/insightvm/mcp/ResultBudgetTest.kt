@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -228,6 +229,68 @@ class ResultBudgetTest {
         assertTrue(r.strategy == BudgetStrategy.HARD_CUT || r.strategy == BudgetStrategy.LINE_CUT)
     }
 
+    private fun records(n: Int, width: Int): JsonArray =
+        buildJsonArray { repeat(n) { i -> add(buildJsonObject { put("id", i); put("x", "y".repeat(width)) }) } }
+
+    /**
+     * Regression: the array with the most ENTRIES was trimmed. When a shorter array held most of the
+     * text, trimming could not fit the document and it was hard-cut into invalid JSON.
+     */
+    @Test
+    fun `the array trimmed is the one with the most text, not the most entries`() {
+        val body = buildJsonObject {
+            put("software", records(600, 60))
+            put("services", records(100, 2_500))
+        }.toString()
+        val r = render(body)
+        assertEquals(BudgetStrategy.STRUCTURAL, r.strategy, r.notice)
+        assertTrue(r.text.length <= 200_000)
+        val doc = JsonCodec.compact.parseToJsonElement(r.text).jsonObject
+        assertEquals(600, doc["software"]!!.jsonArray.size)
+        assertTrue(doc["services"]!!.jsonArray.size in 1 until 100)
+        assertContains(r.notice!!, "services entries")
+    }
+
+    @Test
+    fun `the next largest array is trimmed when the largest cannot be`() {
+        val body = buildJsonObject {
+            // Its first entry alone is over what is left of the budget.
+            put("big", JsonArray(records(1, 4_000) + records(1, 10)))
+            put("small", records(40, 60))
+        }.toString()
+        val r = render(body, maxChars = 6_000)
+        assertEquals(BudgetStrategy.STRUCTURAL, r.strategy, r.notice)
+        val doc = JsonCodec.compact.parseToJsonElement(r.text).jsonObject
+        assertEquals(2, doc["big"]!!.jsonArray.size)
+        assertTrue(doc["small"]!!.jsonArray.size in 1 until 40)
+    }
+
+    /** Regression: a body whose arrays could not be trimmed enough was said to have no array at all. */
+    @Test
+    fun `arrays that cannot be trimmed enough are not reported as absent`() {
+        val oneHugeEntry = buildJsonObject { put("resources", records(1, 9_000)) }
+        val firstEntryTooLong = buildJsonObject { put("resources", records(3, 9_000)) }
+        val twoLongArrays = buildJsonObject { put("a", records(50, 100)); put("b", records(50, 100)) }
+        for (body in listOf(oneHugeEntry, firstEntryTooLong, twoLongArrays, records(3, 9_000))) {
+            val r = render(body.toString(), maxChars = 2_000)
+            assertEquals(BudgetStrategy.HARD_CUT, r.strategy)
+            assertFalse(r.notice!!.contains("no top-level array"), r.notice)
+            assertContains(r.notice!!, "could not make it fit")
+        }
+        val emptyArray = buildJsonObject { putJsonArray("resources") {}; put("text", "y".repeat(9_000)) }
+        assertContains(render(emptyArray.toString(), maxChars = 2_000).notice!!, "no top-level array to trim")
+    }
+
+    /** Every array passed the first guard here, and each cost an encode of the whole document: 78 s. */
+    @Test
+    fun `a body of thousands of small arrays just over the limit is not encoded once for each`() {
+        val body = buildJsonObject { repeat(9_000) { i -> putJsonArray("k$i") { add(1); add(2) } } }.toString()
+        val started = System.nanoTime()
+        val r = render(body, maxChars = body.length - 1)
+        assertEquals(BudgetStrategy.HARD_CUT, r.strategy)
+        assertTrue(System.nanoTime() - started < 5_000_000_000, "took ${(System.nanoTime() - started) / 1_000_000} ms")
+    }
+
     // ------------------------------------------------------------------ rung 4
 
     @Test
@@ -346,6 +409,13 @@ class ResultBudgetTest {
         assertTrue(parseJson(deep).tooDeep)
         assertFalse(parseJson("{\"n\":").tooDeep, "a malformed body is not reported as too deep")
         assertFalse(parseJson("[1]").tooDeep)
+        // The parser quotes the input in a syntax error, so remote text must not pick the diagnosis.
+        for (phrase in listOf("too nested", "Json input is too nested")) {
+            val malformed = "{\"a\":\"$phrase\" x}"
+            val error = assertFailsWith<SerializationException> { JsonCodec.compact.parseToJsonElement(malformed) }
+            assertContains(error.message.orEmpty(), phrase, message = "premise: the input is quoted")
+            assertFalse(parseJson(malformed).tooDeep, phrase)
+        }
 
         val cutNotice = assertNotNull(render(deep, maxChars = 2_000).notice)
         assertFalse(cutNotice.contains("not JSON"), cutNotice)

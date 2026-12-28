@@ -6,10 +6,21 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import java.io.File
+import java.io.OutputStream
+import java.io.PrintStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
@@ -23,6 +34,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -837,5 +849,145 @@ class UpdateInstallerTest {
 
         assertIs<UpdateInstaller.Outcome.Installed>(outcome)
         assertEquals(shared, Files.getPosixFilePermissions(target.toPath()), "the JAR keeps its mode across the swap")
+    }
+
+    // ---------------------------------------------------------------------
+    // The JAR this server started from, and a caller that goes away
+    // ---------------------------------------------------------------------
+
+    private fun stagedFiles() = tempDir.listFiles()!!.filter { it.name.endsWith(UpdateInstaller.STAGED_SUFFIX) }.map { it.name }
+
+    /**
+     * Regression: the target was only hashed when the install began, which could be days after the
+     * check. A JAR replaced in between by something newer was overwritten with the older release.
+     */
+    @Test
+    fun `a JAR replaced since this server started is left alone`() = runBlocking {
+        val source = serverJar(File(tempDir, "source.jar"), marker = "0.4.0")
+        val target = serverJar(File(tempDir, "installed.jar"), marker = "0.3.1")
+        val startedFrom = sha256(target)
+        serverJar(target, marker = "0.5.0")
+        val replacement = sha256(target)
+        val engine = engineServing(source.readBytes())
+        val result = UpdateChecker.Result(true, "0.3.1", "0.4.0", asset = assetFor(source))
+
+        val outcome = UpdateInstaller.install(result, engine, target, startedFromSha256 = startedFrom)
+
+        assertIs<UpdateInstaller.Outcome.Failed>(outcome)
+        assertTrue("was replaced since this server started" in outcome.reason, outcome.reason)
+        assertFalse(tempDir.absolutePath in outcome.reason)
+        assertEquals(replacement, sha256(target))
+        assertEquals(0, engine.requestHistory.size, "nothing is downloaded that could never be applied")
+    }
+
+    @Test
+    fun `a JAR replaced during the download is left alone`() = runBlocking {
+        val source = serverJar(File(tempDir, "source.jar"), marker = "0.4.0")
+        val bytes = source.readBytes()
+        val target = serverJar(File(tempDir, "installed.jar"), marker = "0.3.1")
+        val newer = serverJar(File(tempDir, "newer.jar"), marker = "0.5.0")
+        val engine = MockEngine {
+            newer.copyTo(target, overwrite = true)
+            respond(bytes, HttpStatusCode.OK)
+        }
+        val result = UpdateChecker.Result(true, "0.3.1", "0.4.0", asset = assetFor(source))
+
+        val outcome = UpdateInstaller.install(result, engine, target, startedFromSha256 = sha256(target))
+
+        assertIs<UpdateInstaller.Outcome.Failed>(outcome)
+        assertEquals(sha256(newer), sha256(target))
+        assertEquals(emptyList(), stagedFiles())
+    }
+
+    @Test
+    fun `a release another server has already installed is not downloaded again`() = runBlocking {
+        val source = serverJar(File(tempDir, "source.jar"), marker = "NEW")
+        val target = serverJar(File(tempDir, "installed.jar"), marker = "OLD")
+        val startedFrom = sha256(target)
+        source.copyTo(target, overwrite = true)
+        val engine = engineServing(source.readBytes())
+        val result = UpdateChecker.Result(true, "0.1.6", "9.9.9", asset = assetFor(source))
+
+        val outcome = UpdateInstaller.install(result, engine, target, startedFromSha256 = startedFrom)
+
+        assertEquals(UpdateInstaller.Outcome.Installed("9.9.9", target.absolutePath), outcome)
+        assertEquals(0, engine.requestHistory.size)
+    }
+
+    /** Regression: runBlocking cut the download off from its caller, so cancelling did not stop it. */
+    @Test
+    fun `cancelling stops the download, deletes the partial stage and frees the lock`() = runBlocking {
+        val source = serverJar(File(tempDir, "source.jar"), marker = "NEW")
+        val target = serverJar(File(tempDir, "installed.jar"), marker = "OLD")
+        val originalDigest = sha256(target)
+        // Some of the body, and then nothing more for as long as anyone waits.
+        val body = ByteChannel(autoFlush = true).apply { writeFully(source.readBytes(), 0, 20) }
+        val requested = CompletableDeferred<Unit>()
+        val engine = MockEngine { requested.complete(Unit); respond(body, HttpStatusCode.OK) }
+        val result = UpdateChecker.Result(true, "0.1.6", "9.9.9", asset = assetFor(source))
+
+        val job = launch(Dispatchers.IO) { UpdateInstaller.install(result, engine, target) }
+        try {
+            withTimeout(5_000) { requested.await() }
+            delay(200)
+            assertEquals(1, stagedFiles().size, "premise: the download is under way")
+            job.cancel()
+            assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the download must stop with its caller")
+        } finally {
+            body.cancel(null)
+        }
+
+        assertEquals(emptyList(), stagedFiles())
+        assertEquals(originalDigest, sha256(target))
+        assertEquals(UpdateInstaller.LockResult.Acquired(1), UpdateInstaller.withInstallLock(target) { 1 })
+    }
+
+    /** Regression: a cancelled caller never sees the return value, so a verified stage had no owner. */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a verified stage is handed over even when the caller is cancelled`() = runBlocking {
+        val source = serverJar(File(tempDir, "source.jar"), marker = "NEW")
+        val target = serverJar(File(tempDir, "installed.jar"), marker = "OLD")
+        val result = UpdateChecker.Result(true, "0.1.6", "9.9.9", asset = assetFor(source))
+        var handedOver: UpdateInstaller.Outcome.Staged? = null
+        var returned = false
+
+        target.inputStream().use {
+            launch(Dispatchers.IO) {
+                val caller = coroutineContext[Job]!!
+                UpdateInstaller.install(result, engineServing(source.readBytes()), target) { staged ->
+                    handedOver = staged
+                    caller.cancel()
+                }
+                returned = true
+            }.join()
+        }
+
+        assertFalse(returned, "premise: the outcome itself is lost")
+        val stage = File(assertNotNull(handedOver).stagedPath)
+        assertEquals(sha256(source), sha256(stage), "the stage must still be there for its new owner")
+    }
+
+    /** A client that kills the server mid-write leaves a JAR that cannot start, let alone explain itself. */
+    @Test
+    fun `the backup is named before the JAR is truncated`() {
+        val staged = serverJar(File(tempDir, "staged.jar"), marker = "NEW")
+        val target = serverJar(File(tempDir, "target.jar"), marker = "OLD")
+        val originalDigest = sha256(target)
+        val newDigest = sha256(staged)
+        val backup = File(tempDir, "target.jar${UpdateInstaller.BACKUP_SUFFIX}")
+        val whenNamed = mutableListOf<Pair<String, String>>()
+        val realErr = System.err
+        System.setErr(object : PrintStream(OutputStream.nullOutputStream(), true, "UTF-8") {
+            override fun println(x: String?) {
+                if (x != null && backup.absolutePath in x) whenNamed += sha256(target) to sha256(backup)
+            }
+        })
+        try {
+            assertTrue(UpdateInstaller.overwriteInPlace(staged, target, newDigest))
+        } finally {
+            System.setErr(realErr)
+        }
+        assertEquals(listOf(originalDigest to originalDigest), whenNamed)
     }
 }

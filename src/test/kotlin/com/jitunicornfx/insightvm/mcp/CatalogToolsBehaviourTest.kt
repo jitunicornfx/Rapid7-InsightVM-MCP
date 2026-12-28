@@ -71,6 +71,9 @@ class CatalogToolsBehaviourTest {
         val payload = ByteArray(300_000) { (it % 251).toByte() }
         val dir = kotlin.io.path.createTempDirectory("binary-spill")
         try {
+            // Retention applies here too, not only when the process starts.
+            val expired = SpoolStore(dir).newSpoolFile("old").toFile()
+            expired.setLastModified(System.currentTimeMillis() - 48 * 3_600_000L)
             val h = mcpHarness(spool = SpoolStore(dir)) { Canned(bytes = payload, contentType = "application/zip") }
             val result = h.call("get_logs", mapOf("name" to listOf("nsc.log", "audit.log")))
             val text = h.text(result)
@@ -81,6 +84,8 @@ class CatalogToolsBehaviourTest {
             assertEquals(64, json["sha256"]!!.jsonPrimitive.content.length)
             assertEquals("true", json["base64Truncated"]!!.jsonPrimitive.content)
             assertEquals("false", json["responseTruncated"]!!.jsonPrimitive.content)
+
+            assertFalse(expired.exists(), "an expired file is swept before the spill")
 
             // Only enough base64 to identify the payload; the whole thing is on disk.
             val decoded = java.util.Base64.getDecoder().decode(json["base64"]!!.jsonPrimitive.content)
@@ -289,6 +294,35 @@ class CatalogToolsBehaviourTest {
             h.text(r),
         )
     }
+
+    /**
+     * Regression: every failure invited a retry, so a create or a scan start whose answer was lost was
+     * called again and ran twice.
+     */
+    @Test
+    fun `only a repeatable operation's unclear failure invites a retry`() = runBlocking {
+        val site = mapOf("body" to mapOf("name" to "s"))
+        val lost = mcpHarness { throw java.io.IOException("timeout") }
+        val created = lost.text(lost.call("create_site", site))
+        assertEquals("Tool 'create_site' failed: timeout. $CHECK_BEFORE_REPEATING", created)
+        for ((name, args) in listOf("delete_site" to mapOf("id" to 1), "find_assets" to findAssetsArgs)) {
+            assertContains(lost.text(lost.call(name, args)), "failed: timeout. If this looks transient", message = name)
+        }
+        val export = lost.text(lost.call(ExportTools.EXPORT_TOOL, mapOf("tool" to "get_sites")))
+        assertFalse(export.contains(CHECK_BEFORE_REPEATING), export)
+
+        val gateway = mcpHarness { Canned(status = HttpStatusCode.GatewayTimeout, body = "") }
+        val timedOut = gateway.text(gateway.call("create_site", site))
+        assertContains(timedOut, CHECK_BEFORE_REPEATING)
+        assertFalse(timedOut.contains("retrying may succeed"), timedOut)
+        for ((name, args) in listOf("get_sites" to emptyMap(), "delete_site" to mapOf("id" to 1), "find_assets" to findAssetsArgs)) {
+            assertContains(gateway.text(gateway.call(name, args)), "retrying may succeed", message = name)
+        }
+    }
+
+    private val findAssetsArgs: Map<String, Any?> = mapOf(
+        "body" to mapOf("match" to "all", "filters" to listOf(mapOf("field" to "ip-address", "operator" to "is", "value" to "10.0.0.1"))),
+    )
 
     @Test
     fun `error with empty body`() = runBlocking {

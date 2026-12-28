@@ -14,9 +14,17 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.utils.io.ByteReadChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -253,6 +261,145 @@ class Rapid7ClientTest {
         assertTrue(Rapid7Client.isTextual(ContentType.parse("application/x-www-form-urlencoded")))
         assertFalse(Rapid7Client.isTextual(ContentType.parse("application/zip")))
         assertFalse(Rapid7Client.isTextual(ContentType.parse("image/png")))
+    }
+
+    /**
+     * A plain HTTP server on loopback that counts what arrives. It reads each request whole, then
+     * [onRequest] says whether to answer it and whether to close the connection.
+     */
+    private class LoopbackServer(private val onRequest: (String) -> Reaction) : AutoCloseable {
+        enum class Reaction { ANSWER, REDIRECT, UNAVAILABLE_RETRY_NOW, ANSWER_THEN_CLOSE, DROP }
+
+        private val socket = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
+        private val connectionCount = AtomicInteger()
+        val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())
+        val connections: Int get() = connectionCount.get()
+        val url: String = "http://127.0.0.1:${socket.localPort}"
+
+        init {
+            thread(isDaemon = true) {
+                while (true) {
+                    val connection = runCatching { socket.accept() }.getOrNull() ?: break
+                    connectionCount.incrementAndGet()
+                    thread(isDaemon = true) { runCatching { connection.use(::serve) } }
+                }
+            }
+        }
+
+        private fun serve(connection: Socket) {
+            val input = connection.getInputStream()
+            while (true) {
+                val head = StringBuilder()
+                while (!head.endsWith("\r\n\r\n")) head.append(input.read().also { if (it < 0) return }.toChar())
+                val length = Regex("(?i)content-length: (\\d+)").find(head)?.groupValues?.get(1)?.toInt() ?: 0
+                input.readNBytes(length)
+                val line = head.lines().first().substringBeforeLast(' ')
+                requests += line
+                val reaction = onRequest(line)
+                if (reaction == Reaction.DROP) return
+                connection.getOutputStream().apply {
+                    val status = when (reaction) {
+                        Reaction.REDIRECT -> "302 Found\r\nLocation: /elsewhere"
+                        Reaction.UNAVAILABLE_RETRY_NOW -> "503 Service Unavailable\r\nRetry-After: 0"
+                        else -> "200 OK"
+                    }
+                    write("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}".toByteArray())
+                    flush()
+                }
+                if (reaction == Reaction.ANSWER_THEN_CLOSE) return
+            }
+        }
+
+        override fun close() = socket.close()
+    }
+
+    private fun loopbackClient(server: LoopbackServer) = Rapid7Client(
+        testConfig(console = TEST_CONSOLE.copy(baseUrl = server.url), cloud = TEST_CLOUD.copy(baseUrl = server.url)),
+    )
+
+    /**
+     * Regression: OkHttp sent a request again when a reused connection dropped after the server had
+     * read it, so a scan start or a create could run twice while the caller saw one success.
+     */
+    @Test
+    fun `a write whose connection drops reaches the server exactly once`() = runBlocking {
+        for (family in ApiFamily.entries) {
+            for (method in listOf(HttpMethod.Post, HttpMethod.Put, HttpMethod.Delete)) {
+                LoopbackServer { if (it.endsWith("/op")) LoopbackServer.Reaction.DROP else LoopbackServer.Reaction.ANSWER }.use { server ->
+                    loopbackClient(server).use { client ->
+                        // Leave a connection open from a read and from a write; neither may be picked up.
+                        client.request(family, HttpMethod.Get, "/warm")
+                        client.request(family, HttpMethod.Post, "/warm", jsonBody = buildJsonObject { })
+                        assertFailsWith<IOException> { client.request(family, method, "/op", jsonBody = buildJsonObject { put("a", 1) }) }
+                        assertEquals(listOf("GET /warm", "POST /warm", "${method.value} /op"), server.requests.toList(), "$family")
+                    }
+                }
+            }
+        }
+    }
+
+    /** OkHttp answers a 503 with `Retry-After: 0` by sending again, whatever its connection retry setting says. */
+    @Test
+    fun `a write answered 503 with an immediate Retry-After is not sent again`() = runBlocking {
+        for (family in ApiFamily.entries) {
+            LoopbackServer { LoopbackServer.Reaction.UNAVAILABLE_RETRY_NOW }.use { server ->
+                loopbackClient(server).use { client ->
+                    val response = client.request(family, HttpMethod.Post, "/op", jsonBody = buildJsonObject { })
+                    assertEquals(503, response.status)
+                    assertEquals(listOf("POST /op"), server.requests.toList(), "$family")
+                }
+            }
+        }
+    }
+
+    /** Turning the re-send off alone would break this: the next write would pick up the closed connection. */
+    @Test
+    fun `writes succeed against a server that closes the connection after each reply`() = runBlocking {
+        LoopbackServer { LoopbackServer.Reaction.ANSWER_THEN_CLOSE }.use { server ->
+            loopbackClient(server).use { client ->
+                for (family in ApiFamily.entries) {
+                    repeat(5) { assertTrue(client.request(family, HttpMethod.Post, "/op", jsonBody = buildJsonObject { }).ok) }
+                }
+                assertEquals(List(10) { "POST /op" }, server.requests.toList())
+            }
+        }
+    }
+
+    @Test
+    fun `reads reuse a connection and are sent again when it drops`() = runBlocking {
+        val dropped = AtomicInteger()
+        LoopbackServer { line ->
+            if (line.endsWith("/op") && dropped.getAndIncrement() == 0) LoopbackServer.Reaction.DROP else LoopbackServer.Reaction.ANSWER
+        }.use { server ->
+            loopbackClient(server).use { client ->
+                client.request(ApiFamily.CONSOLE, HttpMethod.Get, "/warm")
+                client.request(ApiFamily.CONSOLE, HttpMethod.Get, "/warm")
+                assertEquals(1, server.connections)
+                // A search is a POST that only reads, which the catalog tells the client.
+                assertTrue(client.request(ApiFamily.CONSOLE, HttpMethod.Post, "/op", jsonBody = buildJsonObject { }, readOnly = true).ok)
+                assertEquals(listOf("GET /warm", "GET /warm", "POST /op", "POST /op"), server.requests.toList())
+            }
+        }
+    }
+
+    @Test
+    fun `reads and writes share redirect, timeout and close behaviour`() = runBlocking {
+        LoopbackServer { line ->
+            if (line.endsWith("/slow")) Thread.sleep(3_000)
+            if (line.endsWith("/moved")) LoopbackServer.Reaction.REDIRECT else LoopbackServer.Reaction.ANSWER
+        }.use { server ->
+            val config = testConfig(console = TEST_CONSOLE.copy(baseUrl = server.url)).copy(requestTimeoutMillis = 500)
+            val client = Rapid7Client(config)
+            for (method in listOf(HttpMethod.Get, HttpMethod.Post)) {
+                assertEquals(302, client.request(ApiFamily.CONSOLE, method, "/moved").status)
+                assertFailsWith<IOException>("$method") { client.request(ApiFamily.CONSOLE, method, "/slow") }
+            }
+            assertFalse(server.requests.any { it.endsWith("/elsewhere") })
+            client.close()
+            for (method in listOf(HttpMethod.Get, HttpMethod.Post)) {
+                assertFailsWith<CancellationException>("$method") { client.request(ApiFamily.CONSOLE, method, "/x") }
+            }
+        }
     }
 
     @Test

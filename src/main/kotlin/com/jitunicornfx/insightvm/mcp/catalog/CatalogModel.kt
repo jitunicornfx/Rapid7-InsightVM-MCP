@@ -59,6 +59,7 @@ data class CatalogOp(
     val description: String = "",
     val readOnly: Boolean,
     val destructive: Boolean = false,
+    /** Runs arbitrary console commands, so it is registered only with `--allow-admin-commands`. See [CatalogLoader.ADMIN_OPS]. */
     val admin: Boolean = false,
     /**
      * Returns or sets an authentication secret (a user's 2FA seed or password, the engine pairing

@@ -11,22 +11,31 @@ import io.ktor.client.request.delete
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.prepareGet
+import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
 import io.ktor.http.headersOf
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.routing.routing
+import io.ktor.server.sse.SSE
+import io.ktor.server.application.install
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readLine
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -37,6 +46,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.net.Socket
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -45,6 +55,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * The `--http` transport as it really runs: a bound socket, the real guard and the real MCP routes
@@ -77,9 +88,20 @@ class HttpRuntimeTest {
         UpdateStatus.reset()
     }
 
+    /** When set, console calls wait for it, so a tool call stays in progress for as long as a test needs. */
+    @Volatile
+    private var consoleGate: CompletableDeferred<Unit>? = null
+
+    /** Console calls that have reached the (mock) console. */
+    private val consoleCalls = Channel<Unit>(Channel.UNLIMITED)
+
     private fun mockClient(config: Config) = Rapid7Client(
         config,
-        consoleEngine = MockEngine { respond("""{"ok":true}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json")) },
+        consoleEngine = MockEngine {
+            consoleCalls.trySend(Unit)
+            consoleGate?.await()
+            respond("""{"ok":true}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        },
         cloudEngine = MockEngine { respond("""{"ok":true}""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json")) },
     )
 
@@ -164,6 +186,33 @@ class HttpRuntimeTest {
 
     private val live: Int get() = runtime!!.sessions.liveCount
 
+    /** Regression: retention ran only at startup, so an --http server left up for months never applied it. */
+    @Test
+    fun `a running http server sweeps expired spool files, unless retention is off`() = runBlocking {
+        val dir = kotlin.io.path.createTempDirectory("http-sweep")
+        val original = SpoolStore.active
+        val store = SpoolStore(dir)
+        try {
+            SpoolStore.install(store)
+            fun aged() = store.newSpoolFile("old").toFile().also { it.setLastModified(System.currentTimeMillis() - 48 * 3_600_000L) }
+            suspend fun sweptWith(hours: Int, waitMillis: Long): Boolean {
+                val file = aged()
+                val c = config.copy(spoolRetentionHours = hours)
+                val built = quietly { buildHttpRuntime(mockClient(c), c, "127.0.0.1", 0, checkReporting(null), spoolSweepMillis = 20) }
+                return try {
+                    !eventually(false, waitMillis) { file.exists() }
+                } finally {
+                    built.shutdown()
+                }
+            }
+            assertFalse(sweptWith(hours = 0, waitMillis = 300))
+            assertTrue(sweptWith(hours = 24, waitMillis = 10_000))
+        } finally {
+            SpoolStore.install(original)
+            dir.toFile().deleteRecursively()
+        }
+    }
+
     // ------------------------------------------------------------------------- session cap
 
     /**
@@ -219,6 +268,277 @@ class HttpRuntimeTest {
         assertEquals(HttpStatusCode.OK, eventually(HttpStatusCode.NotFound, timeoutMillis = 2_000) { listToolsStatus(base, kept) })
         assertEquals(HttpStatusCode.OK, listToolsStatus(base, second))
         assertEquals(2, live)
+    }
+
+    private val slowCall =
+        """{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"resources","arguments":{}}}"""
+
+    /** An open legacy session: its stream, and the path its messages go to. */
+    private inner class Legacy(val base: String, val endpoint: String, val lines: Channel<String?>, val stream: Deferred<Unit>) {
+        suspend fun send(body: String) {
+            val response = http.post("$base$endpoint") {
+                mcpHeaders()
+                contentType(ContentType.Application.Json)
+                setBody(body)
+            }
+            assertEquals(HttpStatusCode.Accepted, response.status, response.bodyAsText())
+        }
+
+        suspend fun answerTo(id: Int): String = withTimeout(10_000) {
+            var line: String
+            do line = lines.receive() ?: error("the stream ended before the answer to $id") while ("\"id\":$id" !in line)
+            line
+        }
+
+        /** Whether the server has ended the stream, given [timeoutMillis] to do so. */
+        suspend fun ended(timeoutMillis: Long): Boolean = withTimeoutOrNull(timeoutMillis) {
+            while (lines.receive() != null) Unit
+            true
+        } ?: false
+    }
+
+    /** Open a legacy session and take it through the handshake. */
+    private suspend fun CoroutineScope.openLegacy(base: String): Legacy {
+        val lines = Channel<String?>(Channel.UNLIMITED)
+        val stream = async {
+            http.prepareGet("$base$LEGACY_SSE_PATH") { mcpHeaders() }.execute { response ->
+                val channel = response.bodyAsChannel()
+                while (true) {
+                    val line = channel.readLine()
+                    lines.send(line)
+                    if (line == null) break
+                }
+            }
+        }
+        val legacy = Legacy(base, withTimeout(10_000) { legacyEndpoint(lines) }, lines, stream)
+        legacy.send(initialize)
+        legacy.answerTo(1)
+        legacy.send("""{"jsonrpc":"2.0","method":"notifications/initialized"}""")
+        return legacy
+    }
+
+    /** The status of a call on [session] once a wrong eviction has had time to happen. */
+    private suspend fun settledStatus(base: String, session: String): HttpStatusCode =
+        eventually(HttpStatusCode.NotFound, timeoutMillis = 1_500) { listToolsStatus(base, session) }
+
+    /**
+     * Regression: the cap closed by age, so the client that connected first and never stopped working
+     * was closed ahead of sessions nobody had used since they were opened.
+     */
+    @Test
+    fun `the cap closes the least recently used session, not the oldest`() = runBlocking {
+        val base = start(maxLiveSessions = 2)
+        val working = openSession(base)
+        val idle = openSession(base)
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, working))
+
+        val third = openSession(base)
+        assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, idle) })
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, working))
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, third))
+        assertEquals(2, live)
+    }
+
+    @Test
+    fun `a legacy session in use outlives an idle one opened after it`() = runBlocking {
+        val base = start(maxLiveSessions = 2)
+        val legacy = openLegacy(base)
+        try {
+            val idle = openSession(base)
+            legacy.send("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
+            legacy.answerTo(2)
+
+            openSession(base)
+            assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, idle) })
+            assertFalse(legacy.ended(timeoutMillis = 500))
+        } finally {
+            legacy.stream.cancel()
+        }
+    }
+
+    @Test
+    fun `a refused request does not count as use of the session it names`() = runBlocking {
+        val base = start(maxLiveSessions = 2)
+        val first = openSession(base)
+        val second = openSession(base)
+        // No token: knowing a session id must not be enough to keep the session alive.
+        val refused = http.post("$base$STREAMABLE_HTTP_PATH") {
+            header("Mcp-Session-Id", first)
+            header(HttpHeaders.Accept, "application/json, text/event-stream")
+            contentType(ContentType.Application.Json)
+            setBody("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
+        }
+        assertEquals(HttpStatusCode.Unauthorized, refused.status)
+
+        openSession(base)
+        assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, first) })
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, second))
+    }
+
+    @Test
+    fun `a session with a call in progress is not closed for one that was used later`() = runBlocking {
+        val gate = CompletableDeferred<Unit>().also { consoleGate = it }
+        val base = start(maxLiveSessions = 2)
+        val busy = openSession(base)
+        val call = async(Dispatchers.IO) { rpc(base, busy, slowCall) }
+        withTimeout(10_000) { consoleCalls.receive() }
+        val idle = openSession(base) // used after the call began, so by last use alone `busy` would go
+
+        openSession(base)
+        assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, idle) })
+        gate.complete(Unit)
+        val (status, body) = withTimeout(10_000) { call.await() }
+        assertEquals(HttpStatusCode.OK, status)
+        assertContains(body, "\"id\":7")
+        assertContains(body, "result")
+    }
+
+    /** Regression: a client that never sent `initialized` lost its running call to idle sessions. */
+    @Test
+    fun `a call in progress protects a session whose client never sent initialized`() = runBlocking {
+        val gate = CompletableDeferred<Unit>().also { consoleGate = it }
+        val base = start(maxLiveSessions = 2)
+        val init = http.post("$base$STREAMABLE_HTTP_PATH") {
+            mcpHeaders()
+            contentType(ContentType.Application.Json)
+            setBody(initialize)
+        }
+        val busy = assertNotNull(init.headers["Mcp-Session-Id"])
+        init.bodyAsText()
+        val call = async(Dispatchers.IO) { rpc(base, busy, slowCall) }
+        withTimeout(10_000) { consoleCalls.receive() }
+        val idle = openSession(base)
+
+        openSession(base)
+        assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, idle) })
+        gate.complete(Unit)
+        assertEquals(HttpStatusCode.OK, withTimeout(10_000) { call.await() }.first)
+    }
+
+    @Test
+    fun `a legacy call in progress protects its session although its POST was answered at once`() = runBlocking {
+        val gate = CompletableDeferred<Unit>().also { consoleGate = it }
+        val base = start(maxLiveSessions = 2)
+        val legacy = openLegacy(base)
+        try {
+            legacy.send(slowCall)
+            withTimeout(10_000) { consoleCalls.receive() }
+            val idle = openSession(base)
+
+            openSession(base)
+            assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, idle) })
+            gate.complete(Unit)
+            assertContains(legacy.answerTo(7), "result")
+        } finally {
+            legacy.stream.cancel()
+        }
+    }
+
+    @Test
+    fun `a legacy session whose call has ended or was cancelled can be closed again`() = runBlocking {
+        val gate = CompletableDeferred<Unit>().also { consoleGate = it }
+        val base = start(maxLiveSessions = 2)
+        val legacy = openLegacy(base)
+        try {
+            // One call answered, one cancelled: a cancelled request never gets a response to end it.
+            legacy.send(slowCall)
+            withTimeout(10_000) { consoleCalls.receive() }
+            gate.complete(Unit)
+            legacy.answerTo(7)
+            consoleGate = CompletableDeferred()
+            legacy.send(slowCall.replace("\"id\":7", "\"id\":8"))
+            withTimeout(10_000) { consoleCalls.receive() }
+            legacy.send("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}""")
+
+            val later = openSession(base)
+            openSession(base)
+            assertTrue(legacy.ended(timeoutMillis = 10_000), "nothing is in progress, and it was used least recently")
+            assertEquals(HttpStatusCode.OK, listToolsStatus(base, later))
+        } finally {
+            legacy.stream.cancel()
+        }
+    }
+
+    @Test
+    fun `the cap holds even when every session has a call in progress`() = runBlocking {
+        val gate = CompletableDeferred<Unit>().also { consoleGate = it }
+        val base = start(maxLiveSessions = 2)
+        val sessions = List(2) { openSession(base) }
+        val calls = sessions.map { session ->
+            async(Dispatchers.IO) { runCatching { rpc(base, session, slowCall) } }.also { withTimeout(10_000) { consoleCalls.receive() } }
+        }
+        val newcomer = openSession(base)
+        assertEquals(2, live)
+        assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, sessions[0]) })
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, newcomer))
+        gate.complete(Unit)
+        withTimeout(20_000) { calls.forEach { it.await() } }
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, sessions[1]))
+    }
+
+    /** An abandoned stream can stay open for hours; if it protected its session, nothing could evict it. */
+    @Test
+    fun `an open event stream does not protect its session`() = runBlocking {
+        val base = start(maxLiveSessions = 2)
+        val streaming = openSession(base)
+        val opened = CompletableDeferred<Unit>()
+        val stream = async(Dispatchers.IO) {
+            runCatching {
+                http.prepareGet("$base$STREAMABLE_HTTP_PATH") { mcpHeaders(streaming) }.execute { response ->
+                    assertEquals(HttpStatusCode.OK, response.status)
+                    opened.complete(Unit)
+                    val channel = response.bodyAsChannel()
+                    while (channel.readLine() != null) Unit
+                }
+            }
+        }
+        try {
+            withTimeout(10_000) { opened.await() }
+            val second = openSession(base)
+            openSession(base)
+            assertEquals(HttpStatusCode.NotFound, eventually(HttpStatusCode.NotFound) { listToolsStatus(base, streaming) })
+            assertEquals(HttpStatusCode.OK, settledStatus(base, second))
+        } finally {
+            stream.cancel()
+        }
+    }
+
+    /**
+     * Regression: nothing was written to an idle legacy stream, so a client that closed its connection
+     * was never noticed and its Server held a slot until the cap closed it.
+     */
+    @Test
+    fun `a legacy client that drops its connection is noticed by the heartbeat`() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.IO)
+        val governor = ServerGovernor(8, scope)
+        val client = mockClient(config)
+        val engine = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            install(SSE)
+            routing {
+                legacySseTransport(LEGACY_SSE_PATH, governor, heartbeatPeriod = 200.milliseconds) {
+                    governor.admit(buildInsightVmServer(client, config).server)
+                }
+            }
+        }
+        engine.start(wait = false)
+        try {
+            val port = withTimeout(10_000) { engine.engine.resolvedConnectors().first().port }
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 10_000
+                socket.getOutputStream().write("GET $LEGACY_SSE_PATH HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n".toByteArray())
+                val reader = socket.getInputStream().bufferedReader()
+                while (!reader.readLine().startsWith("data:")) Unit
+                assertEquals(1, governor.liveCount)
+                // It stays while the client is there, and what it is sent is a comment, which clients skip.
+                while (!reader.readLine().startsWith(":")) Unit
+                assertEquals(1, governor.liveCount)
+            }
+            assertEquals(0, eventually(0) { governor.liveCount })
+        } finally {
+            engine.stop(100, 500)
+            scope.cancel()
+            client.close()
+        }
     }
 
     @Test
@@ -432,6 +752,62 @@ class HttpRuntimeTest {
         } finally {
             stream.cancel()
         }
+    }
+
+    // ------------------------------------------------------------------------- the guard
+
+    /**
+     * The token check runs in a pipeline phase of its own, after CORS. If a Ktor upgrade moved the
+     * phases so that routes ran first, or CORS let something through, this is what would notice.
+     */
+    @Test
+    fun `no route answers without the token, whatever the method or origin`() = runBlocking {
+        val base = start()
+        val session = openSession(base)
+        val before = live
+        val methods = listOf("GET", "POST", "DELETE", "OPTIONS", "HEAD", "PUT", "PATCH").map(::HttpMethod)
+        for (path in listOf(STREAMABLE_HTTP_PATH, LEGACY_SSE_PATH, "$LEGACY_SSE_PATH?sessionId=x", "/", "/nope")) {
+            for (origin in listOf(null, "https://ui.example")) {
+                for (verb in methods) {
+                    val status = http.request("$base$path") {
+                        method = verb
+                        // A refusal to HEAD carries a body, which a reused connection would read as the next answer.
+                        header(HttpHeaders.Connection, "close")
+                        header("Mcp-Session-Id", session)
+                        header(HttpHeaders.Accept, "application/json, text/event-stream")
+                        origin?.let { header(HttpHeaders.Origin, it) }
+                        if (verb == HttpMethod.Post) {
+                            contentType(ContentType.Application.Json)
+                            setBody(initialize)
+                        }
+                    }.status
+                    // CORS itself refuses a method it does not allow, and an OPTIONS that is no preflight.
+                    val refusals = if (origin == null) setOf(401, 429) else setOf(401, 403, 429)
+                    assertTrue(status.value in refusals, "$verb $path from $origin answered $status without a token")
+                }
+            }
+        }
+        assertEquals(before, live, "nothing reached a transport")
+        assertEquals(HttpStatusCode.OK, listToolsStatus(base, session))
+    }
+
+    @Test
+    fun `a bind beyond loopback warns that the listener is not encrypted`() {
+        fun startupLog(host: String): String {
+            val captured = ByteArrayOutputStream()
+            val realErr = System.err
+            System.setErr(PrintStream(captured, true, "UTF-8"))
+            try {
+                buildHttpRuntime(mockClient(config), config, host, 0, checkReporting(null)).shutdown()
+            } finally {
+                System.setErr(realErr)
+            }
+            return captured.toString("UTF-8")
+        }
+        val exposed = startupLog("0.0.0.0")
+        assertContains(exposed, "WARNING: this listener is not encrypted")
+        assertFalse(token in exposed)
+        assertFalse("not encrypted" in startupLog("127.0.0.1"))
     }
 
     // ------------------------------------------------------------------------- browser origins

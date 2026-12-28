@@ -29,19 +29,22 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.asSink
 import kotlinx.io.asSource
 import kotlinx.io.buffered
 import java.io.File
 import java.io.InputStream
 import java.io.PrintStream
-import java.util.concurrent.atomic.AtomicBoolean
 
 const val DEFAULT_HTTP_HOST = "127.0.0.1"
 const val DEFAULT_HTTP_PORT = 3072
@@ -61,14 +64,21 @@ const val LEGACY_SSE_PATH = "/sse"
 internal const val HTTP_NOTIFY_GRACE_MILLIS = 2_000L
 
 /**
- * Most MCP Servers (one per session) the `--http` transport keeps at once; the oldest is closed
- * beyond it. See [ServerGovernor]. Well above what one operator's clients open, and a Server now
+ * Most MCP Servers (one per session) the `--http` transport keeps at once; the least recently
+ * used is closed beyond it. See [ServerGovernor]. Well above what one operator's clients open, and a Server now
  * costs its handler closures, not a copy of every tool definition.
  */
 internal const val HTTP_MAX_LIVE_SESSIONS = 32
 
-/** Guards [autoInstall] so a release is downloaded and installed at most once per process. */
-private val installAttempted = AtomicBoolean(false)
+/** How often an `--http` server, which may run for months, applies the spool retention. */
+internal const val HTTP_SPOOL_SWEEP_MILLIS = 3_600_000L
+
+/**
+ * How long [runStdio] waits, once its client has gone, for a cancelled update to finish tidying up.
+ * A download stops at once; what is waited for is the second or less that verifying a finished one
+ * takes, so its shutdown hook is registered before the JVM starts to exit.
+ */
+internal const val UPDATE_STOP_WAIT_MILLIS = 3_000L
 
 internal enum class Transport { STDIO, HTTP }
 
@@ -178,7 +188,8 @@ class Rapid7InsightVmCommand internal constructor(
         .help(
             "Register the six tools that return or set authentication secrets: a user's two-factor seed (read, " +
                 "regenerate, set), a user's password, and the scan-engine pairing secret (read, create). Off by default, " +
-                "including under --read-only. Equivalent to ${Config.ENV_ALLOW_SECRET_TOOLS}=1.",
+                "including under --read-only. create_user and update_user also accept a password and do not need this " +
+                "flag. Equivalent to ${Config.ENV_ALLOW_SECRET_TOOLS}=1.",
         )
 
     private val noAutoUpdate: Boolean by option("--no-auto-update")
@@ -204,14 +215,14 @@ class Rapid7InsightVmCommand internal constructor(
         }
         val cliFilter = ToolFilter(
             readOnly = readOnly,
-            tags = tags.flatMap { Config.csv(it) }.toSet(),
-            excludeTags = excludeTags.flatMap { Config.csv(it) }.toSet(),
+            tags = filterValues("--tags", tags).toSet(),
+            excludeTags = filterValues("--exclude-tags", excludeTags).toSet(),
             // The only two flags that loosen the environment: each opens one named gate, is explicit, and
             // is logged at startup and reported by insightvm_server_info.
             allowAdminCommands = fromEnv.filter.allowAdminCommands || allowAdminCommands,
             allowSecretTools = fromEnv.filter.allowSecretTools || allowSecretTools,
             families = families,
-            nameGlobs = tools.flatMap { Config.csv(it) },
+            nameGlobs = filterValues("--tools", tools),
         )
         val filter = fromEnv.filter.tighten(cliFilter)
             .copy(allowAdminCommands = cliFilter.allowAdminCommands, allowSecretTools = cliFilter.allowSecretTools)
@@ -235,6 +246,14 @@ class Rapid7InsightVmCommand internal constructor(
             echo("[insightvm-mcp] WARNING: ${Config.TWO_FACTOR_TOKEN_NOTE}", err = true)
         }
         serve(transport, host, port, config)
+    }
+
+    /** Every entry given to the repeatable filter option [name]; one that holds only separators stops the server. */
+    private fun filterValues(name: String, values: List<String>): List<String> = try {
+        values.flatMap { Config.filterValues(name, it) }
+    } catch (e: IllegalArgumentException) {
+        echo("Configuration error: ${e.message}", err = true)
+        throw ProgramResult(1)
     }
 
     /**
@@ -265,14 +284,22 @@ class Rapid7InsightVmCommand internal constructor(
             echo("[insightvm-mcp] WARNING: --tools glob '$it' matches no tool name.", err = true)
         }
         // A glob naming a gated tool is not a typo, so it would otherwise register nothing in silence.
-        if (!filter.allowSecretTools) {
-            CatalogFilter.secretOnlyGlobs(catalogs, filter.nameGlobs).forEach {
-                echo(
-                    "[insightvm-mcp] WARNING: --tools glob '$it' names only tools that return or set authentication " +
-                        "secrets, which are registered only with --allow-secret-tools / ${Config.ENV_ALLOW_SECRET_TOOLS}=1.",
-                    err = true,
-                )
+        CatalogFilter.gatedOnlyGlobs(catalogs, filter).forEach { gated ->
+            val kinds = buildList {
+                if (gated.admin) {
+                    add(
+                        "tools that run arbitrary console commands, which are registered only with " +
+                            "--allow-admin-commands / ${Config.ENV_ALLOW_ADMIN_COMMANDS}=1",
+                    )
+                }
+                if (gated.secret) {
+                    add(
+                        "tools that return or set authentication secrets, which are registered only with " +
+                            "--allow-secret-tools / ${Config.ENV_ALLOW_SECRET_TOOLS}=1",
+                    )
+                }
             }
+            echo("[insightvm-mcp] WARNING: --tools glob '${gated.glob}' names only ${kinds.joinToString(", and ")}.", err = true)
         }
 
         val validTags = "Valid tags: ${CatalogFilter.tags(catalogs).joinToString(", ")}."
@@ -391,6 +418,8 @@ internal fun runServer(transport: Transport, host: String, port: Int, config: Co
                     "as it exits may break this one.",
             )
         }
+        // Read only when it can be needed: it hashes the whole JAR.
+        if (!config.updateCheckDisabled && !config.autoUpdateDisabled) UpdateInstaller.recordStartupJar(jar)
         val removed = UpdateInstaller.cleanupStaleArtifacts(jar)
         if (removed.isNotEmpty()) System.err.println("[insightvm-mcp] Removed stale update files: ${removed.joinToString(", ")}")
     }
@@ -436,105 +465,126 @@ private fun CoroutineScope.startUpdateCheck(config: Config): Deferred<UpdateChec
         async(Dispatchers.IO) { UpdateChecker.check() }
     }
 
+/** Installs a release; its second argument is [UpdateInstaller.install]'s `onStaged`. A seam for tests. */
+internal typealias InstallUpdate =
+    suspend (UpdateChecker.Result, (UpdateInstaller.Outcome.Staged) -> Unit) -> UpdateInstaller.Outcome
+
+private val installRelease: InstallUpdate = { result, onStaged -> UpdateInstaller.install(result, onStaged = onStaged) }
+
+/** The process's one update: its check, and the installation that follows. Sessions only report on it. */
+internal class UpdateRun(
+    val check: Deferred<UpdateChecker.Result>,
+    /** Null when nothing was attempted: no newer release, or automatic installation is switched off. */
+    val outcome: Deferred<UpdateInstaller.Outcome?>,
+)
+
 /**
- * Record [check]'s result in [UpdateStatus] as soon as it finishes, not where a session awaits it:
- * the status must be right even when no session ever does (an `--http` server nobody has connected
- * to, or a client that never finishes initializing). A configuration that rules out installing is
- * recorded at once for the same reason; [autoInstall] only runs once a session is initialized.
+ * Follow [check] through to an installed release, once per process, and return what sessions report
+ * from. Null when there is no check.
+ *
+ * It belongs to the process, not to a session. A client that never sends `initialize` (the stateless
+ * protocol has none) would otherwise leave a server that never updates itself, and a server nobody
+ * has connected to yet would install a release found long before. For the same reason the log line and
+ * [UpdateStatus] are written here, where they happen even if no session ever asks.
  */
-private fun CoroutineScope.trackUpdateStatus(config: Config, check: Deferred<UpdateChecker.Result>?) {
+internal fun CoroutineScope.startUpdate(
+    config: Config,
+    check: Deferred<UpdateChecker.Result>?,
+    install: InstallUpdate = installRelease,
+): UpdateRun? {
     if (config.autoUpdateDisabled) UpdateStatus.markAutoInstallDisabled()
-    if (check == null) return
-    launch {
-        runCatching { check.await() }
-            .onSuccess(UpdateStatus::recordCheck)
-            .onFailure { UpdateStatus.markCheckFailed() }
+    if (check == null) return null
+    val outcome = async {
+        val result = runCatching { check.await() }.onFailure { UpdateStatus.markCheckFailed() }.getOrNull() ?: return@async null
+        UpdateStatus.recordCheck(result)
+        if (!result.updateAvailable) return@async null
+        System.err.println("[insightvm-mcp] ${result.message()}")
+        autoInstall(config, result, install)
     }
+    return UpdateRun(check, outcome)
 }
 
-/** Attach the deferred update result to a session, notifying the client once it is initialized. */
-private fun CoroutineScope.notifyWhenInitialized(
-    server: Server,
-    session: ServerSession,
-    updateCheck: Deferred<UpdateChecker.Result>?,
-    config: Config,
-) {
-    if (updateCheck == null) return
-    session.onInitialized {
-        launch {
-            val result = runCatching { updateCheck.await() }.getOrNull() ?: return@launch
-            if (result.updateAvailable) System.err.println("[insightvm-mcp] ${result.message()}")
-            server.notifyUpdateAvailable(session, result)
-            if (result.updateAvailable) {
-                val outcome = autoInstall(config, result)
-                if (outcome != null) server.notifyUpdateInstalled(session, outcome)
-            }
-        }
-    }
+/**
+ * Tell [session] about [update]: first that a release is available, then what became of installing it.
+ * [graceMillis] is waited before the first notice; see [HTTP_NOTIFY_GRACE_MILLIS].
+ */
+internal suspend fun Server.deliverUpdate(session: ServerSession, update: UpdateRun, graceMillis: Long = 0) {
+    val result = runCatching { update.check.await() }.getOrNull() ?: return
+    if (!result.updateAvailable) return
+    delay(graceMillis)
+    notifyUpdateAvailable(session, result)
+    val outcome = runCatching { update.outcome.await() }.getOrNull() ?: return
+    // A session can start days after the release was staged, and the stage may have been lost since.
+    val now = UpdateStatus.active
+    val lost = outcome is UpdateInstaller.Outcome.Staged && now.installState == UpdateStatus.InstallState.FAILED
+    notifyUpdateInstalled(
+        session,
+        if (lost) UpdateInstaller.Outcome.Failed(now.failureReason ?: UpdateStatus.STAGED_LOST_REASON) else outcome,
+    )
 }
 
 /**
  * Download and install [result]'s release, unless automatic installation is switched off.
  * Returns null when nothing was attempted.
  */
-private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): UpdateInstaller.Outcome? {
-    if (!installAttempted.compareAndSet(false, true)) return null
+private suspend fun autoInstall(config: Config, result: UpdateChecker.Result, install: InstallUpdate): UpdateInstaller.Outcome? {
     if (config.autoUpdateDisabled) {
         System.err.println(
             "[insightvm-mcp] Automatic installation is disabled (${Config.ENV_DISABLE_AUTO_UPDATE} / --no-auto-update); update it manually.",
         )
-        UpdateStatus.markAutoInstallDisabled()
         return null
     }
-    val outcome = UpdateInstaller.install(result)
-    UpdateStatus.recordInstall(outcome)
+    val outcome = install(result, ::applyAtExit)
+    // A staged outcome was recorded by applyAtExit, and may even have been lost again since.
+    if (outcome !is UpdateInstaller.Outcome.Staged) UpdateStatus.recordInstall(outcome)
     when (outcome) {
         is UpdateInstaller.Outcome.Installed ->
             System.err.println("[insightvm-mcp] Installed ${outcome.version}; restart to run it.")
 
-        is UpdateInstaller.Outcome.Staged -> {
-            System.err.println("[insightvm-mcp] Staged ${outcome.version}; it will be applied as this server exits.")
-            val staged = File(outcome.stagedPath)
-            val target = UpdateInstaller.runningJar()
-            if (target != null) {
-                // The stage has to survive until this process exits, which can be days away, while
-                // every sibling started meanwhile sweeps old stages; see keepStagedFresh.
-                val keepAlive = UpdateInstaller.keepStagedFresh(staged) {
-                    UpdateStatus.markStagedLost()
-                    System.err.println(
-                        "[insightvm-mcp] Staged ${outcome.version} has been removed from disk and will NOT be " +
-                            "applied as this server exits. It will be downloaded again on the next check.",
-                    )
-                }
-                runCatching {
-                    Runtime.getRuntime().addShutdownHook(
-                        Thread {
-                            // First: on Windows the keep-alive holds the stage open, which would block
-                            // the swap's own delete of it.
-                            runCatching { keepAlive.close() }
-                            runCatching {
-                                UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.targetSha256)
-                            }
-                        },
-                    )
-                }.onSuccess {
-                    UpdateStatus.markStagedAppliesOnExit()
-                }.onFailure {
-                    runCatching { keepAlive.close() }
-                    System.err.println(
-                        "[insightvm-mcp] Shutting down already; ${outcome.version} remains staged at " +
-                            "${outcome.stagedPath} and will not be applied automatically.",
-                    )
-                }
-            }
-        }
-
         is UpdateInstaller.Outcome.Failed ->
             System.err.println("[insightvm-mcp] Automatic update did not complete: ${outcome.reason}")
 
-        UpdateInstaller.Outcome.Skipped -> Unit
+        is UpdateInstaller.Outcome.Staged, UpdateInstaller.Outcome.Skipped -> Unit
     }
     return outcome
+}
+
+/** Take over a staged update: keep it alive, and apply it from a shutdown hook as this process exits. */
+private fun applyAtExit(outcome: UpdateInstaller.Outcome.Staged) {
+    UpdateStatus.recordInstall(outcome)
+    val staged = File(outcome.stagedPath)
+    val target = UpdateInstaller.runningJar() ?: return
+    // The stage has to survive until this process exits, which can be days away, while
+    // every sibling started meanwhile sweeps old stages; see keepStagedFresh.
+    val keepAlive = UpdateInstaller.keepStagedFresh(staged) {
+        UpdateStatus.markStagedLost()
+        System.err.println(
+            "[insightvm-mcp] Staged ${outcome.version} has been removed from disk and will NOT be " +
+                "applied as this server exits. It will be downloaded again on the next check.",
+        )
+    }
+    runCatching {
+        Runtime.getRuntime().addShutdownHook(
+            Thread {
+                // First: on Windows the keep-alive holds the stage open, which would block
+                // the swap's own delete of it.
+                runCatching { keepAlive.close() }
+                runCatching {
+                    UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.targetSha256)
+                }
+            },
+        )
+    }.onSuccess {
+        UpdateStatus.markStagedAppliesOnExit()
+        System.err.println("[insightvm-mcp] ${stagedMessage(outcome.version)}")
+    }.onFailure {
+        // Nothing ever picks up another process's stage, so leaving it would only waste the space.
+        runCatching { keepAlive.close() }
+        runCatching { staged.delete() }
+        System.err.println(
+            "[insightvm-mcp] Shutting down already; ${outcome.version} was not applied and will be downloaded again on a later start.",
+        )
+    }
 }
 
 /**
@@ -546,12 +596,15 @@ internal fun runStdio(
     config: Config,
     protocolOut: PrintStream,
     input: InputStream = System.`in`,
+    /** Starts the update check. A parameter so tests need not call GitHub. */
+    startCheck: CoroutineScope.(Config) -> Deferred<UpdateChecker.Result>? = { startUpdateCheck(it) },
+    install: InstallUpdate = installRelease,
 ) = runBlocking {
     System.err.println("[insightvm-mcp] Starting over stdio - ${describeConfig(config)}")
     val built = buildInsightVmServer(client, config)
     logRegistration(built.summary, built.selected.size)
     val checkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val updateCheck = checkScope.startUpdateCheck(config).also { checkScope.trackUpdateStatus(config, it) }
+    val update = checkScope.startUpdate(config, checkScope.startCheck(config), install)
     val transport = StdioServerTransport(
         input = input.asSource().buffered(),
         output = protocolOut.asSink().buffered(),
@@ -563,11 +616,16 @@ internal fun runStdio(
     transport.onClose { done.complete() }
     try {
         val session = built.server.createSession(transport)
-        checkScope.notifyWhenInitialized(built.server, session, updateCheck, config)
+        if (update != null) {
+            session.onInitialized { checkScope.launch { built.server.deliverUpdate(session, update) } }
+        }
         done.join()
     } finally {
-        updateCheck?.cancel()
-        checkScope.cancel()
+        // Joined, not just cancelled, or the JVM could exit between an update being verified and its
+        // shutdown hook being registered. Bounded, because the client is waiting for this to exit.
+        withContext(NonCancellable) {
+            withTimeoutOrNull(UPDATE_STOP_WAIT_MILLIS) { checkScope.coroutineContext[Job]?.cancelAndJoin() }
+        }
         client.close()
     }
 }
@@ -583,9 +641,10 @@ internal class HttpRuntime(
     private val updateCheck: Deferred<UpdateChecker.Result>?,
     private val client: Rapid7Client,
 ) {
+    /** Safe to call twice. Waits for a cancelled update to tidy up, for the reason [runStdio] does. */
     fun shutdown() {
         updateCheck?.cancel()
-        checkScope.cancel()
+        runBlocking { withTimeoutOrNull(UPDATE_STOP_WAIT_MILLIS) { checkScope.coroutineContext[Job]?.cancelAndJoin() } }
         client.close()
     }
 }
@@ -600,6 +659,7 @@ internal fun buildHttpRuntime(
     startCheck: CoroutineScope.(Config) -> Deferred<UpdateChecker.Result>? = { startUpdateCheck(it) },
     notifyGraceMillis: Long = HTTP_NOTIFY_GRACE_MILLIS,
     maxLiveSessions: Int = HTTP_MAX_LIVE_SESSIONS,
+    spoolSweepMillis: Long = HTTP_SPOOL_SWEEP_MILLIS,
 ): HttpRuntime {
     System.err.println("[insightvm-mcp] Starting over HTTP on $host:$port - ${describeConfig(config)}")
     if (config.httpAuthToken == null) {
@@ -607,12 +667,27 @@ internal fun buildHttpRuntime(
             "[insightvm-mcp] WARNING: no ${Config.ENV_MCP_AUTH_TOKEN} set; any local process can call this server on $host:$port.",
         )
     }
+    // Warned about, not refused: binding every interface inside a container behind a TLS proxy is legitimate.
+    if (!isLoopback(host)) {
+        System.err.println(
+            "[insightvm-mcp] WARNING: this listener is not encrypted. The bearer token and all vulnerability data cross " +
+                "the network in cleartext; put a TLS-terminating proxy or a tunnel in front of it.",
+        )
+    }
     // Every tool definition is built here, once; each session's Server registers these same objects.
     val prepared = CatalogTools.prepare(config, CatalogLoader.loadAll(config.activeFamilies))
     logRegistration(registrationSummary(prepared), prepared.selected.size)
 
     val checkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val updateCheck = checkScope.startCheck(config).also { checkScope.trackUpdateStatus(config, it) }
+    val updateCheck = checkScope.startCheck(config)
+    val update = checkScope.startUpdate(config, updateCheck)
+    checkScope.launch {
+        // Waits first: runServer has just swept.
+        while (true) {
+            delay(spoolSweepMillis)
+            SpoolStore.active.sweepExpired(config.spoolRetentionHours)
+        }
+    }
     val governor = ServerGovernor(maxLiveSessions, checkScope)
     val engine = embeddedServer(CIO, host = host, port = port) {
         installTransportSecurity(
@@ -627,34 +702,28 @@ internal fun buildHttpRuntime(
         // update notifier is attached to each so every session gets the notice exactly once.
         val newServer: () -> Server = {
             governor.admit(buildInsightVmServer(client, prepared).server).also { server ->
-                if (updateCheck != null) {
-                    server.attachUpdateNotifier(checkScope) { session ->
-                        val result = runCatching { updateCheck.await() }.getOrNull()
-                        if (result != null) {
-                            delay(notifyGraceMillis) // see HTTP_NOTIFY_GRACE_MILLIS
-                            server.notifyUpdateAvailable(session, result)
-                            if (result.updateAvailable) {
-                                val outcome = autoInstall(config, result)
-                                if (outcome != null) server.notifyUpdateInstalled(session, outcome)
-                            }
-                        }
-                    }
+                if (update != null) {
+                    server.attachUpdateNotifier(checkScope) { session -> server.deliverUpdate(session, update, notifyGraceMillis) }
                 }
             }
         }
         // Host/Origin validation is done by installTransportSecurity (it also understands non-loopback
         // binds and INSIGHTVM_HTTP_ALLOWED_ORIGINS); the SDK's own DNS-rebinding guard is
         // localhost-only and would answer 403 to an allow-listed origin, so it is switched off here.
+        // Added before the routes it watches; see its KDoc.
+        trackStreamableSessionUse(governor, STREAMABLE_HTTP_PATH)
         // Streamable HTTP (current spec) on /mcp — this also installs the SSE plugin ...
         mcpStreamableHttp(path = STREAMABLE_HTTP_PATH, enableDnsRebindingProtection = false) { newServer() }
         // ... which the legacy HTTP+SSE transport (GET /sse stream, POST /sse messages) relies on.
-        routing { legacySseTransport(LEGACY_SSE_PATH, newServer = newServer) }
+        routing { legacySseTransport(LEGACY_SSE_PATH, governor, newServer = newServer) }
     }
     return HttpRuntime(engine, governor, notifyGraceMillis, checkScope, updateCheck, client)
 }
 
 private fun runHttp(client: Rapid7Client, config: Config, host: String, port: Int) {
     val runtime = buildHttpRuntime(client, config, host, port)
+    // Ctrl+C or a service manager's stop ends the JVM without waiting for the finally below.
+    runCatching { Runtime.getRuntime().addShutdownHook(Thread { runCatching { runtime.shutdown() } }) }
     try {
         runtime.engine.start(wait = true)
     } finally {

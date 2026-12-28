@@ -141,10 +141,79 @@ class HttpTransportSecurityTest {
         repeat(3) {
             assertEquals(HttpStatusCode.Unauthorized, c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(HttpHeaders.Authorization, "Bearer nope") }.status)
         }
-        // Even the correct token is refused once the budget is spent — the limiter runs before the compare.
+        // This token is shorter than MIN_TOKEN_LENGTH, so it relies on the throttle: even the correct
+        // one is refused once the budget is spent, or a guesser would learn that it had found it.
         val blocked = c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(HttpHeaders.Authorization, "Bearer s3cret-token") }
         assertEquals(HttpStatusCode.TooManyRequests, blocked.status)
         assertEquals("60", blocked.headers[HttpHeaders.RetryAfter])
+    }
+
+    /**
+     * Regression: every local client is 127.0.0.1, so one with a stale token, retrying, used up the
+     * budget and locked out every correctly configured client with it.
+     */
+    @Test
+    fun `a full-length token still works after another client on its address used up the budget`() {
+        val strong = "k".repeat(HttpSecurity.MIN_TOKEN_LENGTH)
+        app(loopbackToken.copy(token = strong, maxAuthFailures = 3)) { c ->
+            suspend fun status(bearer: String?) = c.get("/mcp") {
+                header(HttpHeaders.Host, "localhost")
+                bearer?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+            }.status
+            repeat(3) { assertEquals(HttpStatusCode.Unauthorized, status("stale")) }
+            // Wrong and missing tokens are throttled as before.
+            assertEquals(HttpStatusCode.TooManyRequests, status("stale"))
+            assertEquals(HttpStatusCode.TooManyRequests, status(null))
+            assertEquals(HttpStatusCode.OK, status(strong))
+        }
+        // One character short of the minimum, the throttle still comes first.
+        val short = strong.dropLast(1)
+        app(loopbackToken.copy(token = short, maxAuthFailures = 1)) { c ->
+            suspend fun status(bearer: String) = c.get("/mcp") {
+                header(HttpHeaders.Host, "localhost")
+                header(HttpHeaders.Authorization, "Bearer $bearer")
+            }.status
+            assertEquals(HttpStatusCode.Unauthorized, status("stale"))
+            assertEquals(HttpStatusCode.TooManyRequests, status(short))
+        }
+    }
+
+    /**
+     * Regression: these were sent before the CORS plugin had run, so a browser hid them from the page
+     * and a wrong token looked like a CORS or network failure.
+     */
+    @Test
+    fun `refusals to an allow-listed origin carry the headers that let a browser read them`() =
+        app(loopbackToken.copy(allowedOrigins = listOf("https://app.example"), maxAuthFailures = 1, maxBodyBytes = 10)) { c ->
+            suspend fun post(bearer: String) = c.post("/mcp") {
+                header(HttpHeaders.Host, "localhost")
+                header(HttpHeaders.Origin, "https://app.example")
+                header(HttpHeaders.Authorization, "Bearer $bearer")
+                contentType(ContentType.Application.Json)
+                setBody("{\"a\":\"0123456789abcdef\"}")
+            }
+            val refusals = listOf(
+                HttpStatusCode.PayloadTooLarge to post("s3cret-token"),
+                HttpStatusCode.Unauthorized to post("wrong"),
+                HttpStatusCode.TooManyRequests to post("wrong"),
+            )
+            for ((expected, response) in refusals) {
+                assertEquals(expected, response.status)
+                assertEquals("https://app.example", response.headers[HttpHeaders.AccessControlAllowOrigin], "$expected")
+                val exposed = response.headers[HttpHeaders.AccessControlExposeHeaders].orEmpty()
+                assertTrue(exposed.contains(HttpHeaders.WWWAuthenticate, ignoreCase = true), exposed)
+                assertTrue(exposed.contains(HttpHeaders.RetryAfter, ignoreCase = true), exposed)
+            }
+        }
+
+    /** The CORS plugin passes a same-origin OPTIONS on unanswered; it once skipped the token check. */
+    @Test
+    fun `an OPTIONS that CORS does not answer needs the token`() = app(loopbackToken.copy(allowedOrigins = listOf("http://localhost:3072"))) { c ->
+        val r = c.options("/mcp") {
+            header(HttpHeaders.Host, "localhost:3072")
+            header(HttpHeaders.Origin, "http://localhost:3072")
+        }
+        assertTrue(r.status == HttpStatusCode.Unauthorized || r.status == HttpStatusCode.Forbidden, "${r.status}")
     }
 
     @Test

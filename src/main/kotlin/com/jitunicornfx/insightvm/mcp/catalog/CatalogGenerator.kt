@@ -64,7 +64,6 @@ object CatalogGenerator {
      * The verb must end at a camel-case boundary, so `addendum` is not `add`.
      */
     private val ADDITIVE_OPID = Regex("^(create|add|start|generate|tag|reconnect)[A-Z]")
-    private val ADMIN_OPS = setOf("POST" to "/api/3/administration/commands")
     private val STRIP_KEYS = setOf("example", "examples", "xml", "title", "deprecated", "discriminator", "externalDocs")
     private val COMPOSITIONS = setOf("allOf", "oneOf", "anyOf")
     private val SCALAR_TYPES = setOf("string", "integer", "number", "boolean")
@@ -673,7 +672,7 @@ object CatalogGenerator {
                     ?: throw CatalogGenerationException("missing operationId for ${method.uppercase()} $path")
                 val upper = method.uppercase()
                 val readOnly = CatalogLoader.isRead(upper, path)
-                val admin = (upper to path) in ADMIN_OPS
+                val admin = CatalogLoader.isAdmin(upper, path)
                 ops += CatalogOp(
                     name = family.toolPrefix + snakeCase(opId),
                     opId = opId,
@@ -716,8 +715,9 @@ object CatalogGenerator {
      * Generate every catalog, and the console's search-criteria reference, from [specDir]; validates
      * with the runtime loaders' own invariants. The console specification must carry the reference:
      * the tool that serves it is registered whenever console tools are. The specifications must also
-     * still have every route in [CatalogLoader.SENSITIVE_OPS]: the secret gate is keyed by route, so
-     * a route the vendor renamed would otherwise be published as an ordinary tool, with no error.
+     * still have every route in [CatalogLoader.SENSITIVE_OPS] and [CatalogLoader.ADMIN_OPS]: both gates
+     * are keyed by route, so a route the vendor renamed would otherwise be published as an ordinary
+     * tool, with no error.
      */
     fun generate(specDir: Path): Map<String, String> {
         val result = LinkedHashMap<String, String>()
@@ -746,6 +746,13 @@ object CatalogGenerator {
             throw CatalogGenerationException(
                 "the specifications no longer have ${lost.joinToString { (method, path) -> "$method $path" }}, which " +
                     "CatalogLoader.SENSITIVE_OPS gates as returning or setting a secret; find the renamed route and update the list",
+            )
+        }
+        val lostAdmin = CatalogLoader.ADMIN_OPS - allRoutes
+        if (lostAdmin.isNotEmpty()) {
+            throw CatalogGenerationException(
+                "the specifications no longer have ${lostAdmin.joinToString { (method, path) -> "$method $path" }}, which " +
+                    "CatalogLoader.ADMIN_OPS gates as running arbitrary console commands; find the renamed route and update the list",
             )
         }
         result[SEARCH_CRITERIA_FILE] = output.encodeToString(SearchCriteriaReference.serializer(), found) + "\n"

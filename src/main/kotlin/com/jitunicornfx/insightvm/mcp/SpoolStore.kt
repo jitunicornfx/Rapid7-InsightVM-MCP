@@ -2,7 +2,9 @@ package com.jitunicornfx.insightvm.mcp
 
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -25,6 +27,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.EnumSet
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The spool directory already exists but may not be written into. The message is server-authored:
@@ -56,6 +59,9 @@ open class SpoolStore(val directory: Path) {
     /** The account this process creates files as, once a created directory or a probe file has shown it. */
     @Volatile
     private var self: UserPrincipal? = null
+
+    /** Names of the files running exports are using, their manifests included; see [lease]. */
+    private val inUse: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val posix: Boolean get() = POSIX_VIEW in directory.fileSystem.supportedFileAttributeViews()
 
@@ -264,6 +270,37 @@ open class SpoolStore(val directory: Path) {
      */
     fun writeManifest(spool: Path, text: String): Path = manifestFor(spool).also { createPrivateFile(it, text) }
 
+    /** Open [file], from [newSpoolFile], for writing. Open so tests can make a write fail part way. */
+    open fun openOutput(file: Path): OutputStream = Files.newOutputStream(file)
+
+    /** Cut [file] back to its first [length] bytes. Open so tests can make it fail. */
+    open fun truncate(file: Path, length: Long) {
+        FileChannel.open(file, StandardOpenOption.WRITE).use { it.truncate(length) }
+    }
+
+    /**
+     * Keeps the files one run holds out of every sweep of this store until it is closed.
+     *
+     * A file being written is normally too young to sweep, but that rests on its timestamp and the
+     * clock, and Windows lets an open file be deleted. The lease rests on neither.
+     */
+    inner class Lease internal constructor() : AutoCloseable {
+        private val held = mutableListOf<String>()
+
+        /** Hold [spool] and the manifest that will be written beside it. */
+        fun hold(spool: Path) {
+            val names = listOf(spool, manifestFor(spool)).map { it.fileName.toString() }
+            held += names
+            inUse += names
+        }
+
+        override fun close() {
+            inUse -= held.toSet()
+        }
+    }
+
+    fun lease(): Lease = Lease()
+
     /** Free bytes on the spool volume, or null when it cannot be determined. Open so tests can simulate a full disk. */
     open fun usableSpace(): Long? = runCatching {
         prepare()
@@ -276,7 +313,7 @@ open class SpoolStore(val directory: Path) {
      * Best-effort and never throws. Unlike update sidecars these are deliverables the user asked
      * for, not abandoned debris, so the retention is a day rather than an hour and an operator can
      * disable sweeping entirely. [README_NAME] is never swept, and neither is anything that does
-     * not carry this server's own prefix.
+     * not carry this server's own prefix, nor anything a running export holds ([lease]).
      */
     fun sweepStale(olderThanMillis: Long, now: Long = System.currentTimeMillis()) {
         val entries = runCatching { directory.toFile().listFiles() }.getOrNull() ?: return
@@ -284,10 +321,20 @@ open class SpoolStore(val directory: Path) {
             if (!file.isFile) continue
             val name = file.name
             val sweepable = name.startsWith(FILE_PREFIX) && SWEEPABLE_SUFFIXES.any { name.endsWith(it) }
-            if (!sweepable) continue
+            if (!sweepable || name in inUse) continue
             val lastModified = runCatching { file.lastModified() }.getOrDefault(now)
             if (now - lastModified >= olderThanMillis) runCatching { file.delete() }
         }
+    }
+
+    /**
+     * [sweepStale] by the configured retention, where 0 means never.
+     *
+     * The startup sweep alone left a long-lived server's exports in place for as long as it ran. This
+     * runs again when an export starts and when a binary payload arrives, and hourly under `--http`.
+     */
+    fun sweepExpired(retentionHours: Int) {
+        if (retentionHours > 0) sweepStale(retentionHours * 3_600_000L)
     }
 
     internal fun sanitizeLabel(label: String): String = label
@@ -396,7 +443,8 @@ open class SpoolStore(val directory: Path) {
             access list of its parent directory, and a directory that already existed keeps the
             permissions it had (on POSIX the server refuses one that other accounts can write to). Files older than the configured retention
             (${Config.ENV_SPOOL_RETENTION_HOURS}, default ${Config.DEFAULT_SPOOL_RETENTION_HOURS}h)
-            are deleted at startup — copy anything you need to keep somewhere else.
+            are deleted when the server starts, when it next exports or saves a file, and hourly
+            in --http mode — copy anything you need to keep somewhere else.
         """.trimIndent()
 
         @Volatile

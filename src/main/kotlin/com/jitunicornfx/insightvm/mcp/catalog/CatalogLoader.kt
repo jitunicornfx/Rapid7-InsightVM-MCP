@@ -44,7 +44,8 @@ object CatalogLoader {
      * Two are `GET`s, which `--read-only` alone would keep, so a single injected instruction could
      * pull any user's TOTP seed into the transcript of a read-only server. The list is deliberately
      * narrow: an operation that merely carries a credential among other fields (a site's scan
-     * credentials) is not on it. Revoking the shared secret (`DELETE`) returns nothing and stays an
+     * credentials, or the password `create_user` and `update_user` accept) is not on it, so those two
+     * can set a password without the flag. Revoking the shared secret (`DELETE`) returns nothing and stays an
      * ordinary destructive write.
      *
      * The generator reads this set and fails if the specification lacks any of it, so a renamed route
@@ -62,6 +63,19 @@ object CatalogLoader {
 
     /** Whether an operation returns or sets an authentication secret: one of the [SENSITIVE_OPS]. */
     internal fun isSensitive(method: String, path: String): Boolean = (method to path) in SENSITIVE_OPS
+
+    /**
+     * The operations that run arbitrary commands on the console, keyed by method and path. They are
+     * `admin` in the catalog, and registered only with `--allow-admin-commands`.
+     *
+     * Guarded like [SENSITIVE_OPS]: the generator fails if the specification lacks the route, and the
+     * loader refuses a catalog that clears the flag or sets it anywhere else. Without that, a renamed
+     * route would register command execution by default, with no `confirm` argument.
+     */
+    internal val ADMIN_OPS: Set<Pair<String, String>> = setOf("POST" to "/api/3/administration/commands")
+
+    /** Whether an operation runs arbitrary console commands: one of the [ADMIN_OPS]. */
+    internal fun isAdmin(method: String, path: String): Boolean = (method to path) in ADMIN_OPS
 
     fun load(family: ApiFamily): Catalog {
         val stream = CatalogLoader::class.java.getResourceAsStream(family.resource)
@@ -100,6 +114,7 @@ object CatalogLoader {
             check(op.path.startsWith("/")) { "Catalog ${family.id}: '${op.name}' path must start with '/'" }
             check(op.readOnly == isRead(op.method, op.path)) { "Catalog ${family.id}: '${op.name}' readOnly flag disagrees with its method and path" }
             check(op.sensitive == isSensitive(op.method, op.path)) { "Catalog ${family.id}: '${op.name}' sensitive flag disagrees with its method and path" }
+            check(op.admin == isAdmin(op.method, op.path)) { "Catalog ${family.id}: '${op.name}' admin flag disagrees with its method and path" }
 
             val pathParams = op.params.filter { it.isPath }.map { it.name }.toSet()
             val placeholders = PLACEHOLDER.findAll(op.path).map { it.groupValues[1] }.toSet()

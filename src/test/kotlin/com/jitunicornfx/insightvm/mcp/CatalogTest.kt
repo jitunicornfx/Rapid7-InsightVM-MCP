@@ -122,6 +122,12 @@ class CatalogTest {
         assertTrue(bad(op("get_site").copy(sensitive = true)).contains("sensitive"))
         assertTrue(bad(op("delete_shared_secret", method = "DELETE", path = "/api/3/scan_engines/shared_secret").copy(sensitive = true)).contains("sensitive"))
         CatalogLoader.validate(catalog(ApiFamily.CONSOLE, seed.copy(sensitive = true)), ApiFamily.CONSOLE)
+        // So is the admin gate: without it a cleared flag registers command execution by default.
+        val execute = op("execute_command", method = "POST", path = "/api/3/administration/commands", admin = true)
+        assertTrue(bad(execute.copy(admin = false)).contains("admin flag"))
+        assertTrue(bad(op("get_site", admin = true)).contains("admin flag"))
+        assertTrue(bad(op("get_commands", path = "/api/3/administration/commands", admin = true)).contains("admin flag"))
+        CatalogLoader.validate(catalog(ApiFamily.CONSOLE, execute), ApiFamily.CONSOLE)
         assertTrue(bad(op("t", path = "/a/{id}")).contains("placeholders"))
         assertTrue(bad(op("t", params = listOf(CatalogParam("id", "path", schema = JsonObject(emptyMap()))))).contains("placeholders"))
         assertTrue(bad(op("h", params = listOf(CatalogParam("x", "header", schema = JsonObject(emptyMap()))))).contains("location"))
@@ -245,8 +251,53 @@ class CatalogTest {
         // For the startup warning: globs that match only gated tools (not ones that match nothing).
         assertEquals(
             listOf("*two_factor*", "Reset_Password"),
-            CatalogFilter.secretOnlyGlobs(TEST_CATALOGS, listOf("*two_factor*", "*secret*", "get_site", "nothing_*", "Reset_Password")),
+            CatalogFilter.gatedOnlyGlobs(TEST_CATALOGS, ToolFilter(nameGlobs = listOf("*two_factor*", "*secret*", "get_site", "nothing_*", "Reset_Password"))).map { it.glob },
         )
+    }
+
+    @Test
+    fun `globs that name only gated tools report which gates are closed`() {
+        val cats = mapOf(
+            ApiFamily.CONSOLE to catalog(
+                ApiFamily.CONSOLE,
+                op("run_command", method = "POST", admin = true), op("run_secret").copy(sensitive = true), op("get_site"),
+            ),
+        )
+        fun gated(filter: ToolFilter) = CatalogFilter.gatedOnlyGlobs(cats, filter)
+        val globs = listOf("run_command", "run_secret", "run_*", "*", "nothing")
+        assertEquals(
+            listOf(
+                CatalogFilter.GatedGlob("run_command", admin = true, secret = false),
+                CatalogFilter.GatedGlob("run_secret", admin = false, secret = true),
+                CatalogFilter.GatedGlob("run_*", admin = true, secret = true),
+            ),
+            gated(ToolFilter(nameGlobs = globs)),
+        )
+        // An open gate lets its tools through, so the mixed glob now selects something.
+        assertEquals(listOf("run_secret"), gated(ToolFilter(nameGlobs = globs, allowAdminCommands = true)).map { it.glob })
+        assertEquals(listOf("run_command"), gated(ToolFilter(nameGlobs = globs, allowSecretTools = true)).map { it.glob })
+        assertEquals(emptyList(), gated(ToolFilter(nameGlobs = globs, allowAdminCommands = true, allowSecretTools = true)))
+    }
+
+    /**
+     * The owner's decision: update_user and create_user keep accepting a password with no flag. The
+     * secret gate covers reset_password, not these, and docs/SECURITY.md says so and how to remove them.
+     */
+    @Test
+    fun `update_user and create_user are registered by default and accept a password`() {
+        val byDefault = CatalogFilter.select(TEST_CATALOGS, ToolFilter()).associate { it.op.name to it.op }
+        for (name in listOf("update_user", "create_user")) {
+            val op = byDefault.getValue(name)
+            assertFalse(op.sensitive || op.admin, name)
+            val body = InputSchemaBuilder.build(op, text).properties!!["body"]!!.jsonObject
+            val password = body["properties"]!!.jsonObject["password"]!!.jsonObject
+            assertEquals("string", password["type"]!!.jsonPrimitive.content, name)
+        }
+        // The documented ways to remove them.
+        for (filter in listOf(ToolFilter(readOnly = true), ToolFilter(excludeTags = setOf("User")))) {
+            val names = CatalogFilter.select(TEST_CATALOGS, filter).map { it.op.name }
+            assertFalse("update_user" in names || "create_user" in names, filter.toString())
+        }
     }
 
     @Test

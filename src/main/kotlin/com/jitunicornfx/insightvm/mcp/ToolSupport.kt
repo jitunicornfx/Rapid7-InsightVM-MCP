@@ -116,12 +116,29 @@ internal fun wrapUntrusted(body: String): String {
 }
 
 /**
+ * The advice after an unclear failure of a write that is not idempotent. Inviting a retry there makes
+ * the model start a second scan or create a duplicate record when only the answer was lost.
+ */
+internal const val CHECK_BEFORE_REPEATING =
+    "The operation may already have taken effect: check its state with a read tool before repeating it."
+
+/**
+ * Whether calling [tool] again cannot do more than the first call did. Read from its annotations, so
+ * the advice and what a client is told agree. A read-only tool carries no idempotent hint.
+ */
+internal fun isSafeToRepeat(tool: Tool): Boolean =
+    tool.annotations?.readOnlyHint == true || tool.annotations?.idempotentHint == true
+
+/**
  * An actionable next step for common HTTP error statuses, appended to error results.
  *
  * Server-authored: nothing from the response is interpolated. In particular a 3xx hint never quotes
  * `Location`, which is remote text and would reach the model outside the untrusted-data fence.
+ *
+ * @param safeToRepeat whether the failed operation only reads or is idempotent. A 5xx does not say
+ *   the operation did not happen: a proxy answers 502 or 504 after the console accepted the write.
  */
-internal fun statusHint(status: Int, family: ApiFamily): String? = when (status) {
+internal fun statusHint(status: Int, family: ApiFamily, safeToRepeat: Boolean = true): String? = when (status) {
     // Redirects are never followed (Rapid7Client), so without this every tool fails with a bare
     // "HTTP 302." when the base URL is subtly wrong or a sign-on proxy intercepts the call.
     in 300..399 -> when (family) {
@@ -143,7 +160,11 @@ internal fun statusHint(status: Int, family: ApiFamily): String? = when (status)
     409 -> "Conflict — the resource is in a state that does not permit this operation (e.g. a scan already running)."
     415 -> "Unsupported media type — the request body content type was not accepted."
     429 -> "Rate limited — wait briefly before retrying."
-    in 500..599 -> "Server-side error — retrying may succeed; if it persists check the console/platform status."
+    in 500..599 -> if (safeToRepeat) {
+        "Server-side error — retrying may succeed; if it persists check the console/platform status."
+    } else {
+        "Server-side error. $CHECK_BEFORE_REPEATING"
+    }
     else -> null
 }
 
@@ -201,8 +222,14 @@ fun toolDefinition(
 /**
  * Register [tool] (from [toolDefinition]) with centralized error handling. Thrown exceptions are
  * converted into error results so a single failing call never tears down the session.
+ *
+ * @param safeToRepeat whether a failure may invite a plain retry; see [CHECK_BEFORE_REPEATING].
  */
-fun Server.apiTool(tool: Tool, handler: suspend (args: JsonObject) -> CallToolResult) {
+fun Server.apiTool(
+    tool: Tool,
+    safeToRepeat: Boolean = isSafeToRepeat(tool),
+    handler: suspend (args: JsonObject) -> CallToolResult,
+) {
     val name = tool.name
     addTool(tool) { request ->
         try {
@@ -221,7 +248,11 @@ fun Server.apiTool(tool: Tool, handler: suspend (args: JsonObject) -> CallToolRe
                             "— fix the parameter values to match the tool's input schema, then retry."
                     else ->
                         "Tool '$name' failed: ${e.message ?: e::class.simpleName}. " +
-                            "If this looks transient (timeout, connection reset), retrying may succeed."
+                            if (safeToRepeat) {
+                                "If this looks transient (timeout, connection reset), retrying may succeed."
+                            } else {
+                                CHECK_BEFORE_REPEATING
+                            }
                 },
             )
         }

@@ -121,6 +121,9 @@ internal enum class CutReason {
 
     /** Parsed and re-encoded, but with no top-level array to drop entries from. */
     NO_TRIMMABLE_ARRAY,
+
+    /** Parsed and re-encoded, but dropping entries from any one top-level array was not enough. */
+    ARRAYS_NOT_TRIMMABLE_ENOUGH,
 }
 
 /**
@@ -200,12 +203,14 @@ internal fun renderWithinBudget(
 
     // Rung 3 — structural: drop entries from the largest trimmable top-level array, keeping the
     // document valid, parseable JSON.
-    trimLargestArray(element, limit, budget)?.let {
+    val arrays = trimmableArrays(element)
+    trimLargestArray(element, arrays, compact.length, limit, budget)?.let {
         return it.copy(notice = join(stripNotice, it.notice))
     }
 
     // Rung 4 — cut. The output is a prefix, not a JSON document; the notice says so.
-    val cut = lineAwareCut(compact, limit, budget, CutReason.NO_TRIMMABLE_ARRAY)
+    val reason = if (arrays.isEmpty()) CutReason.NO_TRIMMABLE_ARRAY else CutReason.ARRAYS_NOT_TRIMMABLE_ENOUGH
+    val cut = lineAwareCut(compact, limit, budget, reason)
     return cut.copy(notice = join(stripNotice, cut.notice))
 }
 
@@ -228,7 +233,7 @@ internal class ParseOutcome(val element: JsonElement?, val tooDeep: Boolean = fa
  * Parse [raw], never throwing. kotlinx-serialization (1.12+) refuses input nested deeper than its
  * `maxNestingDepth` with a [SerializationException]; that refusal is reported as [ParseOutcome.tooDeep]
  * so the notice can say why, instead of calling well-formed JSON "not JSON". The library gives the
- * refusal no type of its own, so it is recognised by its message; `ResultBudgetTest` pins that.
+ * refusal no type of its own, so it is recognised by how its message starts; `ResultBudgetTest` pins that.
  */
 internal fun parseJson(raw: String): ParseOutcome = try {
     ParseOutcome(JsonCodec.compact.parseToJsonElement(raw))
@@ -242,12 +247,15 @@ internal fun parseJson(raw: String): ParseOutcome = try {
 
 internal fun parseOrNull(raw: String): JsonElement? = parseJson(raw).element
 
-/** Whether [e] is the parser's nesting-depth refusal. */
+/**
+ * Whether [e] is the parser's nesting-depth refusal. Only the start of the message is compared: the
+ * parser quotes the input in its other errors, so a search of the whole message could match remote text.
+ */
 internal fun isNestingLimit(e: Throwable): Boolean =
-    e is SerializationException && e.message.orEmpty().contains(NESTING_LIMIT_MESSAGE)
+    e is SerializationException && e.message.orEmpty().startsWith(NESTING_LIMIT_MESSAGE)
 
-/** The fragment of kotlinx-serialization's nesting-limit message that identifies it. */
-internal const val NESTING_LIMIT_MESSAGE = "too nested"
+/** How kotlinx-serialization's nesting-limit message starts. */
+internal const val NESTING_LIMIT_MESSAGE = "Json input is too nested"
 
 /**
  * Encode [element], neutralising the ENCODER'S OUTPUT rather than trusting the upstream pass.
@@ -272,42 +280,80 @@ internal fun encodeOrNull(json: Json, element: JsonElement): String? = try {
     null
 }
 
+/** An array that may be trimmed, with its key in the root object (null when it is the root). */
+private class TrimCandidate(val key: String?, val array: JsonArray)
+
+/** The non-empty arrays [trimLargestArray] may drop entries from. */
+private fun trimmableArrays(root: JsonElement): List<TrimCandidate> = when (root) {
+    is JsonArray -> listOf(TrimCandidate(null, root))
+    is JsonObject -> root.entries
+        .filter { it.key !in ResultBudget.NEVER_TRIM_KEYS }
+        .mapNotNull { entry -> (entry.value as? JsonArray)?.let { TrimCandidate(entry.key, it) } }
+    else -> emptyList()
+}.filter { it.array.isNotEmpty() }
+
 /**
- * Drop trailing entries from the largest trimmable array so the document fits, keeping it valid,
- * parseable JSON. Returns null when there is nothing worth trimming (a single deeply-nested object,
- * for instance), so the caller falls through to the cut.
+ * Drop trailing entries from the largest of [arrays] so the document fits, keeping it valid,
+ * parseable JSON. Returns null when that is not possible (a single deeply-nested object, for
+ * instance), so the caller falls through to the cut.
+ *
+ * Largest means the most encoded characters, not the most entries: a few long entries can outweigh
+ * hundreds of short ones, and only dropping those makes the document fit. When the first entry alone
+ * is over the budget the next largest array is tried.
+ *
+ * @param compactLength the length of [root] as compact JSON.
  *
  * Entries are dropped from the TAIL: the API returns records in the order the caller sorted them,
  * so the head is always the records they asked for first. Only DIRECT children of the root are
  * considered — recursing would produce a valid-but-misleading document for a marginal saving.
  */
-private fun trimLargestArray(root: JsonElement, limit: Int, budget: ResultBudget): BudgetedBody? {
-    val key: String?
-    val array: JsonArray
-    when (root) {
-        is JsonArray -> {
-            key = null
-            array = root
-        }
-
-        is JsonObject -> {
-            val candidate = root.entries
-                .filter { it.key !in ResultBudget.NEVER_TRIM_KEYS }
-                .mapNotNull { entry -> (entry.value as? JsonArray)?.let { entry.key to it } }
-                .maxByOrNull { it.second.size }
-                ?: return null
-            key = candidate.first
-            array = candidate.second
-        }
-
-        else -> return null
-    }
-    if (array.size < 2) return null
-
+private fun trimLargestArray(
+    root: JsonElement,
+    arrays: List<TrimCandidate>,
+    compactLength: Int,
+    limit: Int,
+    budget: ResultBudget,
+): BudgetedBody? {
     // One pass: encode each entry once and accumulate. No binary search, no repeated whole-document
     // encoding — the cost is O(total size), the same as the compact encode already performed.
-    val lengths = array.map { (encodeOrNull(JsonCodec.compact, it) ?: return null).length }
+    val measured = arrays.filter { it.array.size >= 2 }.map { candidate ->
+        candidate to candidate.array.map { (encodeOrNull(JsonCodec.compact, it) ?: return null).length }
+    }
+    return measured.map { it to it.second.sumOf { length -> length + 1L } }
+        .sortedByDescending { (_, total) -> total }
+        // Emptying a smaller array leaves more behind, so once that is over the limit no later one can help.
+        .takeWhile { (_, total) -> compactLength - total <= limit }
+        // What trimArray would find, by arithmetic: it encodes the whole document, and a body just over
+        // the limit with thousands of small arrays would be encoded once for each of them.
+        .filter { (measuredArray, total) ->
+            val (candidate, lengths) = measuredArray
+            val emptied = compactLength - total + 1 + markerLength(root, candidate)
+            lengths.first() + 1 <= limit - emptied - SAFETY_MARGIN
+        }
+        .map { (candidate, _) -> candidate }
+        .firstNotNullOfOrNull { (candidate, lengths) -> trimArray(root, candidate, lengths, limit, budget) }
+}
 
+/** How much longer the truncation marker makes the document, with its key; a bare array gets none. */
+private fun markerLength(root: JsonElement, candidate: TrimCandidate): Int {
+    val key = candidate.key ?: return 0
+    fun encoded(element: JsonElement) = encodeOrNull(JsonCodec.compact, element)?.length ?: 0
+    val marker = encoded(truncationMarker(key, candidate.array.size, candidate.array.size))
+    // The marker replaces a key of its name the API body already carried.
+    (root as JsonObject)[ResultBudget.TRUNCATION_KEY]?.let { return marker - encoded(it) }
+    return marker + ResultBudget.TRUNCATION_KEY.length + 4 // two quotes, a colon and a comma
+}
+
+/** [root] with only the leading entries of [candidate] that fit, or null when not even one does. */
+private fun trimArray(
+    root: JsonElement,
+    candidate: TrimCandidate,
+    lengths: List<Int>,
+    limit: Int,
+    budget: ResultBudget,
+): BudgetedBody? {
+    val key = candidate.key
+    val array = candidate.array
     val shell = shellDocument(root, key, array.size)
     val shellLength = encodeOrNull(JsonCodec.compact, shell)?.length ?: return null
     val available = limit - shellLength - SAFETY_MARGIN
@@ -466,4 +512,6 @@ private fun cutReasonLine(reason: CutReason, parseCeilingChars: Int): String = w
         "The response was JSON nested too deeply to process, so it is shown as received: per-record " +
             "links were not stripped and no records were trimmed.\n"
     CutReason.NO_TRIMMABLE_ARRAY -> "The response had no top-level array to trim.\n"
+    CutReason.ARRAYS_NOT_TRIMMABLE_ENOUGH ->
+        "Dropping entries from one of the response's top-level arrays could not make it fit.\n"
 }

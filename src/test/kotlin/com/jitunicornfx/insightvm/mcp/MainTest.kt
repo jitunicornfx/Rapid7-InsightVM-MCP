@@ -142,6 +142,37 @@ class MainTest {
     }
 
     @Test
+    fun `a glob that names only the admin command is explained too`() {
+        val (gated, served) = command()
+        val alone = gated.test("--tools execute_command")
+        assertEquals(1, alone.statusCode, alone.output)
+        assertContains(alone.stderr, "'execute_command' names only tools that run arbitrary console commands")
+        assertContains(alone.stderr, "--allow-admin-commands / ${Config.ENV_ALLOW_ADMIN_COMMANDS}=1")
+        assertFalse(alone.stderr.contains("--allow-secret-tools"), alone.stderr)
+        assertTrue(served.isEmpty())
+
+        val (mixed, servedMixed) = command()
+        val partial = mixed.test("--tools 'get_site*' --tools execute_command")
+        assertEquals(0, partial.statusCode, partial.output)
+        assertContains(partial.stderr, "--allow-admin-commands")
+        assertEquals(1, servedMixed.size)
+
+        val (allowed, _) = command()
+        assertFalse(allowed.test("--allow-admin-commands --tools execute_command").stderr.contains("WARNING"))
+    }
+
+    @Test
+    fun `a filter option that holds only separators exits 1 instead of filtering nothing`() {
+        for (option in listOf("--tags", "--exclude-tags", "--tools")) {
+            val (cmd, served) = command()
+            val result = cmd.test("$option ,")
+            assertEquals(1, result.statusCode, option)
+            assertContains(result.stderr, "Configuration error: $option holds only separators")
+            assertTrue(served.isEmpty(), option)
+        }
+    }
+
+    @Test
     fun `no-update-check implies no-auto-update`() {
         val (cmd, served) = command { testConfig().copy(updateCheckDisabled = false, autoUpdateDisabled = false) }
         assertEquals(0, cmd.test("--no-update-check").statusCode)

@@ -163,6 +163,9 @@ class UpdateNotificationTest {
 
         val data = assertNotNull(withTimeoutOrNull(2_000) { received.await() }).params.data.jsonObject
         assertTrue("9.9.9" in data["message"]!!.jsonPrimitive.content)
+        // Restarting one client of several changes nothing, so the notice must name the condition.
+        assertEquals(stagedMessage("9.9.9"), data["message"]!!.jsonPrimitive.content)
+        assertTrue("only if no other server is running from the same JAR" in data["message"]!!.jsonPrimitive.content)
         assertTrue(data["restart_required"]!!.jsonPrimitive.content.toBoolean())
     }
 

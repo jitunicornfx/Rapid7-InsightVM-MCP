@@ -125,6 +125,23 @@ class SpoolStoreTest {
     }
 
     @Test
+    fun `a leased file and its manifest survive any sweep until the lease is closed`() {
+        val file = store.newSpoolFile("get_assets")
+        val manifest = store.writeManifest(file, "{}")
+        val day = 24 * 3_600_000L
+        for (f in listOf(file, manifest)) f.toFile().setLastModified(System.currentTimeMillis() - 2 * day)
+        store.lease().use { lease ->
+            lease.hold(file)
+            store.sweepExpired(24)
+            assertTrue(Files.exists(file) && Files.exists(manifest))
+        }
+        store.sweepExpired(0)
+        assertTrue(Files.exists(file), "0 never sweeps")
+        store.sweepExpired(24)
+        assertFalse(Files.exists(file) || Files.exists(manifest))
+    }
+
+    @Test
     fun `usableSpace reports the volume and MIN_FREE_BYTES is a real reserve`() {
         val free = store.usableSpace()
         assertTrue(free == null || free >= 0)

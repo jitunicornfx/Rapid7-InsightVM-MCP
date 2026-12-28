@@ -48,7 +48,7 @@ object CatalogTools {
     const val TOOL_GROUPS_TOOL = "insightvm_list_tool_groups"
     const val SEARCH_CRITERIA_TOOL = "insightvm_search_criteria"
 
-    private val IDEMPOTENT_METHODS = setOf("PUT", "DELETE")
+    internal val IDEMPOTENT_METHODS = setOf("PUT", "DELETE")
 
     /** One selected operation with its finished tool definition and the budget its results use. */
     internal class PreparedOperation(
@@ -172,11 +172,15 @@ object CatalogTools {
                 rawContentType = bound.rawContentType ?: ContentType.Text.Plain,
                 accept = acceptFor(op),
                 expectBinary = op.responses.binary,
+                readOnly = op.readOnly,
             )
             // A binary body is hashed and may be spilled to a file of up to the response cap: blocking
             // work kept off Dispatchers.Default, where the SDK runs every session's handlers.
             if (response.bytes != null) {
-                withContext(Dispatchers.IO) { ResponseSanitizer.toToolResult(response, op, family, opBudget, keepLinks, spool) }
+                withContext(Dispatchers.IO) {
+                    spool?.sweepExpired(config.spoolRetentionHours)
+                    ResponseSanitizer.toToolResult(response, op, family, opBudget, keepLinks, spool)
+                }
             } else {
                 ResponseSanitizer.toToolResult(response, op, family, opBudget, keepLinks, spool)
             }

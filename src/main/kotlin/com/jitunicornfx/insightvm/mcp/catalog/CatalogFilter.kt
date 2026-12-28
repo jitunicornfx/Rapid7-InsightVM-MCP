@@ -71,16 +71,22 @@ object CatalogFilter {
         return globs.filter { glob -> globToRegex(glob).let { regex -> names.none { regex.matches(it) } } }
     }
 
+    /** A glob whose every match is behind a closed gate: the admin gate, the secret gate, or some behind each. */
+    data class GatedGlob(val glob: String, val admin: Boolean, val secret: Boolean)
+
     /**
-     * The entries of [globs] that match at least one operation in [catalogs], and only operations
-     * behind the secret gate. Such a glob is not a typo, so [unmatchedGlobs] stays quiet about it,
-     * yet without `--allow-secret-tools` it registers nothing.
+     * The name globs of [filter] that match at least one operation in [catalogs], and only operations
+     * behind a gate [filter] keeps closed. Such a glob is not a typo, so [unmatchedGlobs] stays quiet
+     * about it, yet it registers nothing until the flag for that gate is given.
      */
-    fun secretOnlyGlobs(catalogs: Map<ApiFamily, Catalog>, globs: Collection<String>): List<String> {
+    fun gatedOnlyGlobs(catalogs: Map<ApiFamily, Catalog>, filter: ToolFilter): List<GatedGlob> {
         val ops = catalogs.values.flatMap { it.ops }
-        return globs.filter { glob ->
+        fun adminClosed(op: CatalogOp) = op.admin && !filter.allowAdminCommands
+        fun secretClosed(op: CatalogOp) = op.sensitive && !filter.allowSecretTools
+        return filter.nameGlobs.mapNotNull { glob ->
             val matched = globToRegex(glob).let { regex -> ops.filter { regex.matches(it.name) } }
-            matched.isNotEmpty() && matched.all { it.sensitive }
+            if (matched.isEmpty() || !matched.all { adminClosed(it) || secretClosed(it) }) return@mapNotNull null
+            GatedGlob(glob, admin = matched.any(::adminClosed), secret = matched.any(::secretClosed))
         }
     }
 

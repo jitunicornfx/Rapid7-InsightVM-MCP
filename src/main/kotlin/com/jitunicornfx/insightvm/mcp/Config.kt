@@ -79,7 +79,8 @@ data class ToolFilter(
     val allowAdminCommands: Boolean = false,
     /**
      * Register the operations that return or set authentication secrets (off by default, and
-     * independent of [readOnly]: two of them are reads). See
+     * independent of [readOnly]: two of them are reads). `create_user` and `update_user` also accept
+     * a password and are not behind this gate. See
      * [com.jitunicornfx.insightvm.mcp.catalog.CatalogLoader.SENSITIVE_OPS].
      */
     val allowSecretTools: Boolean = false,
@@ -133,7 +134,7 @@ data class Config(
     val defaultPageSize: Int = PagingDefaults.DEFAULT_PAGE_SIZE,
     /** Where exported results are written; null means the per-user default. See [SpoolStore]. */
     val spoolDirectory: String? = null,
-    /** Hours an exported file survives before the startup sweep removes it; 0 never sweeps. */
+    /** Hours an exported file survives before a sweep removes it (see [SpoolStore.sweepExpired]); 0 never sweeps. */
     val spoolRetentionHours: Int = DEFAULT_SPOOL_RETENTION_HOURS,
     /** Whether insightvm_export_to_file is registered at all — the only tool that writes files. */
     val exportDisabled: Boolean = false,
@@ -283,9 +284,38 @@ data class Config(
         internal fun csv(value: String?): List<String> =
             value?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
 
+        /**
+         * The entries of the comma-separated tool filter [name] (a variable or an option). Unset or blank
+         * is no filter. A value of separators alone is refused: `INSIGHTVM_TAGS=,` is what two unset
+         * template variables leave behind, and it used to read as "no filter", so every tool was registered.
+         */
+        internal fun filterValues(name: String, value: String?): List<String> {
+            val entries = csv(value)
+            require(entries.isNotEmpty() || value.isNullOrBlank()) {
+                "$name holds only separators, which would filter nothing; name at least one value or leave it out."
+            }
+            return entries
+        }
+
+        /**
+         * The whole number in the environment variable [name], whose raw value is [value]; null when unset
+         * or blank. Anything else fails startup, for the reason [parseFlag] gives: a typo used to select
+         * the default in silence, so a retention of `1h` kept exported files for 24 hours. The message
+         * names the variable only. A number too large for a [Long] becomes the nearest one, and the caller
+         * clamps it like any other out-of-range number.
+         */
+        internal fun parseWholeNumber(name: String, value: String?): Long? {
+            val trimmed = value?.trim()
+            if (trimmed.isNullOrEmpty()) return null
+            val number = requireNotNull(trimmed.toBigIntegerOrNull()) { "$name must be a whole number, in digits only." }
+            return number.coerceIn(Long.MIN_VALUE.toBigInteger(), Long.MAX_VALUE.toBigInteger()).toLong()
+        }
+
         fun fromEnv(env: Map<String, String> = System.getenv()): Config {
             fun get(name: String): String? = env[name]?.takeIf { it.isNotBlank() }
             fun flag(name: String): Boolean = parseFlag(name, env[name])
+            // Zero and negatives have always meant "use the default" for the settings that must be positive.
+            fun positive(name: String): Long? = parseWholeNumber(name, env[name])?.takeIf { it > 0 }
 
             // Every flag is read up front, so a malformed one fails startup whether or not the setting
             // it belongs to is in use.
@@ -293,8 +323,8 @@ data class Config(
             val insecureTls = flag(ENV_CONSOLE_INSECURE_TLS)
             val filter = ToolFilter(
                 readOnly = flag(ENV_READ_ONLY),
-                tags = csv(env[ENV_TAGS]).toSet(),
-                excludeTags = csv(env[ENV_EXCLUDE_TAGS]).toSet(),
+                tags = filterValues(ENV_TAGS, env[ENV_TAGS]).toSet(),
+                excludeTags = filterValues(ENV_EXCLUDE_TAGS, env[ENV_EXCLUDE_TAGS]).toSet(),
                 allowAdminCommands = flag(ENV_ALLOW_ADMIN_COMMANDS),
                 allowSecretTools = flag(ENV_ALLOW_SECRET_TOOLS),
             )
@@ -306,22 +336,27 @@ data class Config(
             val console = consoleFromEnv(env, allowHttp = allowHttp, insecureTls = insecureTls)
             val cloud = get(ENV_API_KEY)?.let { key ->
                 val region = Region.fromCode(get(ENV_REGION) ?: DEFAULT_REGION)
-                val base = get(ENV_CLOUD_BASE_URL)?.trimEnd('/') ?: "https://${region.code}.api.insight.rapid7.com/vm"
-                // The API key travels on every request; never let an override downgrade it to cleartext by accident.
-                require(base.startsWith("https://") || (allowHttp && base.startsWith("http://"))) {
-                    "$ENV_CLOUD_BASE_URL must use https (set $ENV_ALLOW_HTTP=1 to permit cleartext http)."
-                }
+                val base = get(ENV_CLOUD_BASE_URL)?.let { normalizeCloudBaseUrl(it, allowHttp = allowHttp) }
+                    ?: "https://${region.code}.api.insight.rapid7.com/vm"
                 CloudConfig(apiKey = headerSafeSecret(ENV_API_KEY, key), region = region, baseUrl = base)
             }
             if (cloud == null && get(ENV_REGION) != null && console == null) {
                 throw IllegalStateException("$ENV_REGION is set but $ENV_API_KEY is missing.")
             }
 
-            val timeout = get(ENV_TIMEOUT_MS)?.toLongOrNull()?.takeIf { it > 0 } ?: DEFAULT_TIMEOUT_MS
-            val maxBytes = (get(ENV_MAX_RESPONSE_BYTES)?.toLongOrNull()?.takeIf { it > 0 } ?: DEFAULT_MAX_RESPONSE_BYTES)
+            // Clamped because OkHttp refuses a longer one on every request, and Ktor reads Long.MAX_VALUE,
+            // which a number too large to hold becomes, as no timeout at all.
+            val timeout = (positive(ENV_TIMEOUT_MS) ?: DEFAULT_TIMEOUT_MS).coerceAtMost(Int.MAX_VALUE.toLong())
+            val maxBytes = (positive(ENV_MAX_RESPONSE_BYTES) ?: DEFAULT_MAX_RESPONSE_BYTES)
                 .coerceAtMost(MAX_RESPONSE_BYTES_CEILING)
-            val maxResultChars = (get(ENV_MAX_RESULT_CHARS)?.toIntOrNull()?.takeIf { it > 0 } ?: DEFAULT_MAX_RESULT_CHARS)
-                .coerceIn(MIN_MAX_RESULT_CHARS, MAX_MAX_RESULT_CHARS)
+            val maxResultChars = (positive(ENV_MAX_RESULT_CHARS) ?: DEFAULT_MAX_RESULT_CHARS.toLong())
+                .coerceIn(MIN_MAX_RESULT_CHARS.toLong(), MAX_MAX_RESULT_CHARS.toLong()).toInt()
+            val defaultPageSize = (positive(ENV_DEFAULT_PAGE_SIZE) ?: PagingDefaults.DEFAULT_PAGE_SIZE.toLong())
+                .coerceIn(1L, PagingDefaults.MAX_PAGE_SIZE.toLong()).toInt()
+            // 0 is a real value here (never sweep), so a negative one is ambiguous rather than "the default".
+            val retentionHours = parseWholeNumber(ENV_SPOOL_RETENTION_HOURS, env[ENV_SPOOL_RETENTION_HOURS])
+                ?: DEFAULT_SPOOL_RETENTION_HOURS.toLong()
+            require(retentionHours >= 0) { "$ENV_SPOOL_RETENTION_HOURS must not be negative; 0 never sweeps." }
             val origins = csv(env[ENV_HTTP_ALLOWED_ORIGINS]).filter { it != "*" }
 
             return Config(
@@ -331,10 +366,9 @@ data class Config(
                 maxResponseBytes = maxBytes,
                 maxResultChars = maxResultChars,
                 keepRecordLinks = keepRecordLinks,
-                defaultPageSize = (get(ENV_DEFAULT_PAGE_SIZE)?.toIntOrNull()?.takeIf { it > 0 } ?: PagingDefaults.DEFAULT_PAGE_SIZE)
-                    .coerceIn(1, PagingDefaults.MAX_PAGE_SIZE),
+                defaultPageSize = defaultPageSize,
                 spoolDirectory = get(ENV_SPOOL_DIR),
-                spoolRetentionHours = (get(ENV_SPOOL_RETENTION_HOURS)?.toIntOrNull()?.takeIf { it >= 0 } ?: DEFAULT_SPOOL_RETENTION_HOURS),
+                spoolRetentionHours = retentionHours.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 exportDisabled = exportDisabled,
                 httpAuthToken = get(ENV_MCP_AUTH_TOKEN)?.let { headerSafeSecret(ENV_MCP_AUTH_TOKEN, it) },
                 httpAllowedOrigins = origins,
@@ -394,6 +428,32 @@ data class Config(
             // A URL without an explicit port means the console's default (3780), not the scheme default.
             val port = if (parsed.specifiedPort == 0) DEFAULT_CONSOLE_PORT else parsed.specifiedPort
             return "${parsed.protocol.name}://${parsed.host.lowercase()}:$port"
+        }
+
+        /**
+         * Validate the cloud base URL override and drop its trailing slashes. Unlike the console URL it may
+         * have a path prefix (a proxy's `/vm`), and it keeps the scheme's own default port. Userinfo is
+         * refused because this URL is logged at startup and reported by insightvm_server_info; a query or
+         * fragment, because the API paths are appended after it. Only `https` is accepted unless [allowHttp]
+         * is set: the API key travels on every request. The messages never repeat the value, which may
+         * hold the password they complain about.
+         */
+        internal fun normalizeCloudBaseUrl(raw: String, allowHttp: Boolean = false): String {
+            // Trimming also drops the CR that a CRLF env file leaves on each value.
+            val trimmed = raw.trim()
+            require('@' !in trimmed) { "$ENV_CLOUD_BASE_URL must not contain credentials." }
+            require('?' !in trimmed && '#' !in trimmed) { "$ENV_CLOUD_BASE_URL must not contain a query string or fragment." }
+            require(trimmed.none { it.isWhitespace() || it.isISOControl() }) {
+                "$ENV_CLOUD_BASE_URL must not contain whitespace or control characters."
+            }
+            // Ktor silently substitutes "localhost" for a missing host, so check the raw text first.
+            require(HOST_PRESENT.containsMatchIn(trimmed)) { "$ENV_CLOUD_BASE_URL must be a full URL with a scheme and a host." }
+            val parsed = runCatching { Url(trimmed) }.getOrNull()
+            requireNotNull(parsed) { "$ENV_CLOUD_BASE_URL is not a valid URL." }
+            require(parsed.protocol == URLProtocol.HTTPS || (allowHttp && parsed.protocol == URLProtocol.HTTP)) {
+                "$ENV_CLOUD_BASE_URL must use https (set $ENV_ALLOW_HTTP=1 to permit cleartext http)."
+            }
+            return trimmed.trimEnd('/')
         }
     }
 }

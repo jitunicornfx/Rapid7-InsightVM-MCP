@@ -7,12 +7,14 @@ import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
+import io.ktor.server.application.isHandled
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.header
 import io.ktor.server.request.httpMethod
 import io.ktor.server.response.header
 import io.ktor.server.response.respondText
+import io.ktor.util.pipeline.PipelinePhase
 import java.net.InetAddress
 import java.security.MessageDigest
 
@@ -67,7 +69,7 @@ internal class AuthFailureLimiter(
 
     private val entries = LinkedHashMap<String, Entry>()
 
-    /** True when [client] has exhausted its budget and must be refused before credentials are even checked. */
+    /** True when [client] has exhausted its budget and is refused; see [installTransportSecurity] for who is asked. */
     @Synchronized
     fun isBlocked(client: String): Boolean {
         val now = clock()
@@ -114,8 +116,17 @@ internal class AuthFailureLimiter(
  *     [HttpSecurity.MIN_TOKEN_LENGTH] characters.
  *  4. **Body size cap** — declared `Content-Length` above the limit is refused with 413.
  *  5. **Brute-force throttle** — after [HttpSecurity.maxAuthFailures] bad tokens from one client
- *     address within the window, further attempts get 429 until the window passes.
+ *     address within the window, further attempts get 429 until the window passes. An address is often
+ *     shared: every local client is 127.0.0.1, and everyone behind a proxy is the proxy. So the exact
+ *     token is accepted even then, provided it has [HttpSecurity.MIN_TOKEN_LENGTH] characters, or one
+ *     client with a stale token would lock out the rest. A token that long is not guessable at any
+ *     rate. A shorter one relies on the throttle, so there the right token is refused as well: accepting
+ *     it would tell a guesser it had been found.
  *  6. **CORS** — default-deny; only the allow-listed origins get CORS headers.
+ *
+ * The Host and Origin checks run before CORS, the rest after it. A browser hides a response without
+ * CORS headers from the page, so a 401, 429 or 413 sent earlier looked like a network failure to a
+ * client on an allowed origin.
  */
 fun Application.installTransportSecurity(security: HttpSecurity) {
     val allowedOriginSet = security.allowedOrigins.mapNotNull { normalizeOrigin(it) }.toSet()
@@ -151,26 +162,36 @@ fun Application.installTransportSecurity(security: HttpSecurity) {
             }
         }
 
-        // CORS preflights carry no credentials; let the CORS plugin answer them (only for allowed origins).
-        val isPreflight = request.httpMethod == HttpMethod.Options && request.header(HttpHeaders.Origin) != null
+    }
+
+    // Ktor's CORS plugin works in the Validators phase, which comes after Plugins, so an interceptor in
+    // Plugins runs before it wherever it is installed. The next phase after this one is Call: the routes.
+    val tokenGuard = PipelinePhase("TokenGuard")
+    insertPhaseAfter(ApplicationCallPipeline.Validators, tokenGuard)
+    intercept(tokenGuard) {
+        val request = call.request
+
+        // CORS preflights carry no credentials, and the CORS plugin has already answered them by now.
+        // Anything it did not answer needs the token, whatever its method.
+        if (call.isHandled) return@intercept finish()
 
         security.token?.let { expected ->
-            if (!isPreflight) {
-                val client = request.origin.remoteAddress
-                if (limiter.isBlocked(client)) {
-                    call.response.header(HttpHeaders.RetryAfter, (security.authFailureWindowMillis / 1000).toString())
-                    call.respondText("Too many failed authentication attempts.", status = HttpStatusCode.TooManyRequests)
-                    return@intercept finish()
-                }
-                val presented = request.header(HttpHeaders.Authorization)?.let(::bearerToken)
-                if (presented == null || !constantTimeEquals(presented, expected)) {
-                    limiter.recordFailure(client)
-                    call.response.header(HttpHeaders.WWWAuthenticate, "Bearer realm=\"$SERVER_NAME\"")
-                    call.respondText("Unauthorized.", status = HttpStatusCode.Unauthorized)
-                    return@intercept finish()
-                }
-                limiter.recordSuccess(client)
+            val client = request.origin.remoteAddress
+            val presented = request.header(HttpHeaders.Authorization)?.let(::bearerToken)
+            val matches = presented != null && constantTimeEquals(presented, expected)
+            val throttleExempt = matches && expected.length >= HttpSecurity.MIN_TOKEN_LENGTH
+            if (!throttleExempt && limiter.isBlocked(client)) {
+                call.response.header(HttpHeaders.RetryAfter, (security.authFailureWindowMillis / 1000).toString())
+                call.respondText("Too many failed authentication attempts.", status = HttpStatusCode.TooManyRequests)
+                return@intercept finish()
             }
+            if (!matches) {
+                limiter.recordFailure(client)
+                call.response.header(HttpHeaders.WWWAuthenticate, "Bearer realm=\"$SERVER_NAME\"")
+                call.respondText("Unauthorized.", status = HttpStatusCode.Unauthorized)
+                return@intercept finish()
+            }
+            limiter.recordSuccess(client)
         }
 
         request.header(HttpHeaders.ContentLength)?.toLongOrNull()?.let { length ->
@@ -198,6 +219,8 @@ fun Application.installTransportSecurity(security: HttpSecurity) {
         allowHeader("MCP-Protocol-Version")
         allowHeader("Last-Event-ID")
         exposeHeader("Mcp-Session-Id")
+        exposeHeader(HttpHeaders.WWWAuthenticate)
+        exposeHeader(HttpHeaders.RetryAfter)
         allowNonSimpleContentTypes = true
     }
 }

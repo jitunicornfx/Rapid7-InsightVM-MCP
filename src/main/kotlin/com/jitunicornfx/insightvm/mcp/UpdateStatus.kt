@@ -148,6 +148,15 @@ internal fun updateInfo(snapshot: UpdateStatus.Snapshot): JsonObject = buildJson
 }
 
 /**
+ * What to tell an operator about a staged update, wherever it is said. It names the condition: another
+ * server running from the same JAR makes the exiting one discard its stage
+ * ([UpdateInstaller.installStagedAtShutdown]), so restarting one client of several changes nothing.
+ */
+internal fun stagedMessage(version: String?): String =
+    "Version $version has been downloaded and verified, and will be applied when this server exits, but only if no " +
+        "other server is running from the same JAR. Close every client that uses it, then start one again to run it."
+
+/**
  * One server-authored sentence or two describing [snapshot]. The install wording matches
  * [notifyUpdateInstalled]'s, so the tool and the notice tell an operator the same thing.
  */
@@ -169,8 +178,7 @@ internal fun updateSummary(snapshot: UpdateStatus.Snapshot): String {
             "Version ${snapshot.installedVersion} has been installed. Restart the server to run it."
 
         UpdateStatus.InstallState.STAGED -> if (snapshot.appliesOnExit) {
-            "Version ${snapshot.installedVersion} has been downloaded and verified, and will be applied when this server " +
-                "exits. Restart the server to run it."
+            stagedMessage(snapshot.installedVersion)
         } else {
             "Version ${snapshot.installedVersion} has been downloaded and verified but will NOT be applied automatically, " +
                 "because the server was already shutting down. Update it manually."

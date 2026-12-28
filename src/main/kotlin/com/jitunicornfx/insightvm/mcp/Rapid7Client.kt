@@ -18,9 +18,11 @@ import io.ktor.http.contentType
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import kotlinx.serialization.json.JsonElement
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 
 /**
  * HTTP wrapper around the two InsightVM API families.
@@ -32,6 +34,9 @@ import java.util.Base64
  * Responses are never thrown on non-2xx; bodies are streamed through a size cap that stops the
  * transfer, so a hostile or runaway response cannot exhaust memory; redirects are never followed
  * (a 3xx could otherwise bounce credentials to an arbitrary `Location`).
+ *
+ * Each family has two clients that differ only in how they treat a dropped connection; see
+ * [FamilyClients].
  */
 class Rapid7Client(
     private val config: Config,
@@ -55,22 +60,60 @@ class Rapid7Client(
         val limitBytes: Long = 0,
     )
 
-    private val consoleHttp: HttpClient? = config.console?.let { console ->
-        if (consoleEngine != null) {
-            HttpClient(consoleEngine) { configureClient() }
-        } else {
-            // Build the OkHttp client eagerly (engine { config { } } runs lazily on first use) so TLS
-            // misconfiguration fails — and the insecure-mode banner prints — at startup.
-            val okHttp = OkHttpClient.Builder().also { TlsSupport.apply(it, console, warn) }.build()
-            HttpClient(OkHttp) {
-                engine { preconfigured = okHttp }
-                configureClient()
-            }
+    /**
+     * The clients of one API family.
+     *
+     * OkHttp sends a request again, without telling the caller, when a reused connection drops. For
+     * [read] that is wanted: servers close idle connections all the time. For [write] it could start
+     * a second scan or create a duplicate record, because the server may have acted on the request
+     * before the connection dropped. So [write] never re-sends, after a drop or a 503. It also
+     * never picks up an idle connection, or an ordinary write would fail whenever the server had just
+     * closed one.
+     */
+    private class FamilyClients(val read: HttpClient, val write: HttpClient) : AutoCloseable {
+        override fun close() {
+            read.close()
+            write.close()
         }
     }
 
-    private val cloudHttp: HttpClient? = config.cloud?.let {
-        if (cloudEngine != null) HttpClient(cloudEngine) { configureClient() } else HttpClient(OkHttp) { configureClient() }
+    private val consoleHttp: FamilyClients? = config.console?.let { console ->
+        // The OkHttp client is built eagerly (engine { config { } } runs lazily on first use) so TLS
+        // misconfiguration fails — and the insecure-mode banner prints — at startup.
+        if (consoleEngine != null) mockClients(consoleEngine)
+        else okHttpClients(OkHttpClient.Builder().also { TlsSupport.apply(it, console, warn) }.build())
+    }
+
+    private val cloudHttp: FamilyClients? = config.cloud?.let {
+        if (cloudEngine != null) mockClients(cloudEngine) else okHttpClients(OkHttpClient())
+    }
+
+    /** One client serves both roles: an injected engine has no connections to drop. */
+    private fun mockClients(engine: HttpClientEngine): FamilyClients =
+        HttpClient(engine) { configureClient() }.let { FamilyClients(read = it, write = it) }
+
+    /** Both clients come from [base], so TLS trust and host name checks cannot differ between them. */
+    private fun okHttpClients(base: OkHttpClient): FamilyClients {
+        val unpooled = base.newBuilder()
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            // OkHttp also re-sends after a 503 with `Retry-After: 0`, whatever the retry setting below
+            // says, and a proxy can answer that after the console has acted. Nothing here reads the header.
+            .addNetworkInterceptor { chain -> chain.proceed(chain.request()).newBuilder().removeHeader("Retry-After").build() }
+            .build()
+        return FamilyClients(
+            read = HttpClient(OkHttp) {
+                engine { preconfigured = base }
+                configureClient()
+            },
+            write = HttpClient(OkHttp) {
+                engine {
+                    preconfigured = unpooled
+                    // It has to be set here: Ktor turns the retry back on over a preconfigured client.
+                    config { retryOnConnectionFailure(false) }
+                }
+                configureClient()
+            },
+        )
     }
 
     private fun HttpClientConfig<*>.configureClient() {
@@ -92,10 +135,13 @@ class Rapid7Client(
         ApiFamily.CLOUD -> config.cloud?.baseUrl
     } ?: throw IllegalStateException("${family.displayName} is not configured.")
 
-    private fun httpFor(family: ApiFamily): HttpClient = when (family) {
-        ApiFamily.CONSOLE -> consoleHttp
-        ApiFamily.CLOUD -> cloudHttp
-    } ?: throw IllegalStateException("${family.displayName} is not configured.")
+    private fun httpFor(family: ApiFamily, readOnly: Boolean): HttpClient {
+        val clients = when (family) {
+            ApiFamily.CONSOLE -> consoleHttp
+            ApiFamily.CLOUD -> cloudHttp
+        } ?: throw IllegalStateException("${family.displayName} is not configured.")
+        return if (readOnly) clients.read else clients.write
+    }
 
     /**
      * Perform a request against [family]. This is the only way a request is made: the target is
@@ -108,6 +154,8 @@ class Rapid7Client(
      * @param accept value of the `Accept` header; defaults to JSON.
      * @param expectBinary the catalog marks the success body a file (`CatalogResponses.binary`): a 2xx
      *   body is kept as bytes whatever its content type says. An error body is still text.
+     * @param readOnly whether the request may be sent again after a dropped connection
+     *   ([FamilyClients]). The catalog knows which POSTs only search; without it, only a GET is a read.
      */
     suspend fun request(
         family: ApiFamily,
@@ -119,9 +167,10 @@ class Rapid7Client(
         rawContentType: ContentType = ContentType.Text.Plain,
         accept: ContentType = ContentType.Application.Json,
         expectBinary: Boolean = false,
+        readOnly: Boolean = method == HttpMethod.Get,
     ): ApiResponse {
         require(path.startsWith("/")) { "path must start with '/'" }
-        return httpFor(family).prepareRequest(baseUrlFor(family) + path) {
+        return httpFor(family, readOnly).prepareRequest(baseUrlFor(family) + path) {
             this.method = method
             applyAuth(family)
             header(HttpHeaders.Accept, accept.toString())

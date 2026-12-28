@@ -114,6 +114,7 @@ class UpdateStatusTest {
         assertEquals("true", info().text("appliesOnExit"))
         assertEquals("true", info().text("restartRequired"))
         assertContains(info().text("summary")!!, "will be applied when this server exits")
+        assertContains(info().text("summary")!!, "only if no other server is running from the same JAR. Close every client")
         assertFalse(info().toString().contains("/opt/insightvm"), "no path reaches the model")
 
         UpdateStatus.markStagedLost()

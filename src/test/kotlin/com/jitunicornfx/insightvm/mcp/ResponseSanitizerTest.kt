@@ -7,6 +7,10 @@ import com.jitunicornfx.insightvm.mcp.catalog.CatalogResponses
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
+import org.junit.jupiter.api.function.ThrowingSupplier
+import java.time.Duration
+import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -42,6 +46,75 @@ class ResponseSanitizerTest {
     @Test
     fun `control characters are scrubbed but tabs and newlines survive`() {
         assertEquals("a\tb\nc", ResponseSanitizer.scrubControlCharacters("a\tb\u0007\u0000\nc"))
+    }
+
+    /** Regression: carriage return and the C1 range passed the scrub; U+009B is ESC and `[` in one character. */
+    @Test
+    fun `carriage returns and C1 controls cannot reach the client`() {
+        val csi = Char(0x9B)
+        assertEquals("a\nb\nc\nd", ResponseSanitizer.scrubControlCharacters("a\r\nb\rc\nd"))
+        assertEquals("", ResponseSanitizer.scrubControlCharacters((0x7F..0x9F).joinToString("") { Char(it).toString() }))
+        assertEquals("\u00A0é", ResponseSanitizer.scrubControlCharacters("\u00A0é"))
+
+        fun result(type: String, body: String) =
+            text(ResponseSanitizer.toToolResult(ApiResponse(200, true, type, text = body), op, ApiFamily.CONSOLE))
+        val raw = result("application/json", "{\"b\":\"a${csi}2Jz\"}")
+        val escaped = result("application/json", "{\"b\":\"a\\u009b2Jz\"}")
+        val html = result("text/html", "<p>a&#x9b;2Jz</p>")
+        val plain = result("text/plain", "secret\rfake${csi}2J\r\nx")
+        for (out in listOf(raw, escaped, html, plain)) assertFalse(out.contains(csi) || out.contains('\r'), out)
+        for (out in listOf(raw, escaped, html)) assertContains(out, "a2Jz")
+        assertContains(plain, "secret\nfake2J\nx")
+    }
+
+    /**
+     * What htmlToText did before its markup passes became linear: the reference its output is compared
+     * with. Quadratic on unclosed markup, so only ever given short input.
+     */
+    private fun stripMarkupWithRegexes(html: String): String {
+        var s = html.replace("\r\n", "\n")
+        s = Regex("(?is)<(script|style)\\b[^>]*>.*?</\\1\\s*>").replace(s, " ")
+        s = Regex("(?s)<!--.*?-->").replace(s, " ")
+        s = Regex("(?i)<\\s*(/?(p|div|br|li|tr|h[1-6]|ul|ol|table|section|article|pre|blockquote)|hr)\\b[^>]*>").replace(s, "\n")
+        return Regex("<[^>]*>").replace(s, " ")
+    }
+
+    @Test
+    fun `the linear markup passes give the output of the regexes they replaced`() {
+        val pieces = listOf(
+            "<", ">", "/", "</", "<!--", "-->", "--", "!", " ", "\n", "\t", "a", "x y", "é", "\u0301", "_", "1", "-", "\"",
+            "<script>", "<SCRIPT src=x>", "<script", "</script>", "</Script >", "</script", "<scripts>", "<style>",
+            "<style a='>'>", "</style>", "</STYLE\n>", "</style", "<p>", "</p>", "< p >", "<pre>", "</ pre>", "<p", "<h1>",
+            "<h7>", "<hr/>", "</hr>", "<br/>", "< / div>", "<table x=1>", "<b>", "</b>", "&lt;", "&#60;", "script", "style", "p>",
+        )
+        val random = Random(20261228)
+        repeat(60_000) {
+            val html = buildString { repeat(random.nextInt(1, 16)) { append(pieces.random(random)) } }
+            // With no markup left, the rest of htmlToText does the same to both.
+            assertEquals(finish(stripMarkupWithRegexes(html)), ResponseSanitizer.htmlToText(html), "input: $html")
+        }
+    }
+
+    /** The steps htmlToText applies after the markup is gone. */
+    private fun finish(stripped: String): String {
+        val text = ResponseSanitizer.scrubControlCharacters(ResponseSanitizer.decodeEntities(stripped))
+            .lines().joinToString("\n") { Regex("[ \\t]{2,}").replace(it.trim(), " ") }
+        return ResponseSanitizer.escapeMarkup(Regex("\\n{3,}").replace(text, "\n\n").trim())
+    }
+
+    /**
+     * Regression: each pass searched to the end of the text again from every unclosed opener. 100,000
+     * characters of `<` took 18 seconds, four times as long for twice the text, outside every timeout.
+     */
+    @Test
+    fun `unclosed markup is reduced in linear time`() {
+        val size = 2_000_000
+        for (unit in listOf("<", "<!--", "<script>", "<script", "<style>", "<script><style>", "<p ", "< ", "</script ")) {
+            for (html in listOf(unit.repeat(size / unit.length), "<pre>" + unit.repeat(size / unit.length) + "</pre>")) {
+                val out = assertTimeoutPreemptively(Duration.ofSeconds(20), ThrowingSupplier { ResponseSanitizer.htmlToText(html) }, unit)
+                assertFalse(out.contains('<') || out.contains('>'))
+            }
+        }
     }
 
     @Test

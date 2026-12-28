@@ -43,8 +43,8 @@ Out of scope: a compromised operator machine, a malicious bundled specification,
 * JSON and plain-text responses have `<` and `>` replaced with `&lt;`/`&gt;` (`neutralizeMarkup`). Clients that render
   tool output as Markdown/HTML therefore cannot execute anything embedded in, say, a vulnerability proof. `&` is left
   alone so already-escaped data is not double-escaped; the transformation is reversible for the model.
-* Control characters (except tab and newline) are scrubbed from all text, so terminal escape sequences in banners cannot
-  reach a console client.
+* Control characters, C0 and C1, are scrubbed from all text except tab and newline, so terminal escape sequences in
+  banners cannot reach a console client. A carriage return becomes a newline.
 * Binary responses (`get_logs`' zip bundles, `download_report`'s report files) are never inlined: a JSON descriptor
   with size, SHA-256 and a capped base64 prefix is returned instead. A body with a non-text label is binary, and so
   is the success body of an operation the catalog marks binary, whatever its label: `download_report`'s spec labels
@@ -67,7 +67,9 @@ Out of scope: a compromised operator machine, a malicious bundled specification,
 
 * `POST /api/3/administration/commands` executes arbitrary console commands. It is **not registered** unless
   `--allow-admin-commands` / `INSIGHTVM_ALLOW_ADMIN_COMMANDS=1`, and even then the call must carry
-  `confirm="EXECUTE"`. It is also excluded by `--read-only`.
+  `confirm="EXECUTE"`. It is also excluded by `--read-only`. The route is pinned (`CatalogLoader.ADMIN_OPS`): the loader
+  refuses a catalog that clears or moves the `admin` flag, and generation fails if the route disappears from the
+  specification.
 * Six operations exist to return or set an authentication secret: a user's two-factor seed (`GET`, `POST` and
   `PUT /api/3/users/{id}/2FA`), a user's password (`PUT /api/3/users/{id}/password`) and the scan-engine pairing
   secret (`GET` and `POST /api/3/scan_engines/shared_secret`). They are **not registered** unless `--allow-secret-tools` /
@@ -79,6 +81,13 @@ Out of scope: a compromised operator machine, a malicious bundled specification,
   merely carries a credential among other fields, such as a site's scan credentials, is not on it. The export tool
   refuses these operations even when the flag registers them, because an export writes its result to disk. Startup
   logs `SECRET TOOLS ENABLED` and `insightvm_server_info` reports `secretToolsEnabled`.
+* **The secret gate does not stop password setting.** `update_user` (`PUT /api/3/users/{id}`) and `create_user`
+  (`POST /api/3/users`) accept a `password`, and also set a user's role, and both are **registered by default**, with
+  no flag. A manipulated model can therefore change a user's password, or create a user, as far as the console account
+  allows. This is deliberate: they are the ordinary user-management tools. To remove them, use `--read-only` /
+  `INSIGHTVM_READ_ONLY=1` (removes every write), `--exclude-tags User` / `INSIGHTVM_EXCLUDE_TAGS=User` (removes every
+  tool tagged `User`, reads included), or a `--tools` or `--tags` allow-list that does not select them. No option
+  excludes a single tool by name. A console account without user-management rights limits them at the source.
 * Every write is annotated `destructiveHint=true` unless it only adds (its id starts with `create`, `add`, `start`,
   `generate`, `tag` or `reconnect`): 114 of the 152 writes, including every `DELETE`, every `PUT` that replaces or
   updates state, scan and status changes, password and 2FA resets, and `execute_command`. The default is destructive,
@@ -95,14 +104,17 @@ Out of scope: a compromised operator machine, a malicious bundled specification,
   each open one named gate and are logged at startup.
 * On/off variables accept only `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`. Any other value stops the server,
   so a typo such as `INSIGHTVM_READ_ONLY=y` cannot leave a safety flag off while every mutating tool is registered.
+  For the same reason a numeric variable that is not a whole number (a retention of `1h`), a negative retention, and a
+  tag or tool filter that holds only commas stop the server instead of selecting a default or no filter.
 
 ### Credential egress
 
 * Redirects are never followed (`followRedirects = false`): a 3xx cannot bounce `Authorization`/`X-Api-Key` elsewhere.
   The tool result says why the call stopped and which setting to check, and never quotes the `Location` it was sent.
 * Console and cloud URLs must be `https` unless `INSIGHTVM_ALLOW_HTTP=1` is set deliberately.
-* The console URL must be a bare origin (no path, query, fragment or embedded credentials).
-* Secrets are redacted from every `toString()`; startup logs print hosts and regions only. stdout is reserved for the
+* The console URL must be a bare origin (no path, query, fragment or embedded credentials). The cloud base URL override
+  may add a path prefix, and nothing else.
+* Secrets are redacted from every `toString()`; startup logs print API base URLs and regions only. stdout is reserved for the
   JSON-RPC stream and `System.out` is redirected to stderr in stdio mode.
 * `INSIGHTVM_API_KEY`, `INSIGHTVM_CONSOLE_2FA_TOKEN` and `INSIGHTVM_MCP_AUTH_TOKEN` are trimmed and must then be
   visible ASCII, or startup fails naming the variable and a position, never the value. Ktor and OkHttp reject a bad
@@ -127,12 +139,13 @@ Out of scope: a compromised operator machine, a malicious bundled specification,
 | Control | Detail |
 |---|---|
 | Bearer token | `INSIGHTVM_MCP_AUTH_TOKEN`; compared with `MessageDigest.isEqual`. **Mandatory, and at least 32 characters,** when `--host` is not loopback — the server refuses to start otherwise, because the throttle below is per address and does not stop guesses spread across addresses. On loopback it is optional, but a missing or shorter token is warned about. |
-| Brute-force throttle | 20 failed attempts per client address per minute → `429` with `Retry-After`, checked before the token compare. Bounded memory (10 000 clients, oldest evicted). |
+| Encryption | None: the listener speaks plain HTTP. Off loopback the bearer token, the arguments and all returned data cross the network in cleartext, and anyone who reads the token can replay it. Put a TLS-terminating proxy or a tunnel in front; startup prints a warning. It is not refused, because binding every interface inside a container behind such a proxy is legitimate. |
+| Brute-force throttle | 20 failed attempts per client address per minute → `429` with `Retry-After`. Clients often share an address (all local ones do), so a correct token of at least 32 characters is still accepted, and one misconfigured client cannot lock out the rest; a token that long does not need the throttle. With a shorter token, allowed on loopback only, the throttle is checked before the compare and refuses the correct token too. Bounded memory (10 000 clients, oldest evicted). |
 | DNS rebinding | On loopback binds the `Host` header must name the server (bind address, `localhost`, loopback literals, or an allow-listed origin's host) → else `421`. |
 | Browser origins | Any request carrying `Origin` must match `INSIGHTVM_HTTP_ALLOWED_ORIGINS` exactly (scheme+host+port, default ports normalised) → else `403`. `*` is ignored. |
-| CORS | Default-deny; only allow-listed origins receive CORS headers. Preflights skip the bearer check but not the origin check. |
+| CORS | Default-deny; only allow-listed origins receive CORS headers. Preflights are answered by the CORS plugin without a token, after the origin check; anything it does not answer needs the token, whatever its method. The token, throttle and size checks run after CORS, so a browser client on an allowed origin can read a `401`, `429` or `413` and its `WWW-Authenticate` or `Retry-After`. |
 | Request size | Declared `Content-Length` above 4 MiB → `413`, before the body is read. A body that declares no length (chunked) is read by the SDK transport under its own 4 MiB limit, on `/mcp` and on the legacy message endpoint alike (the legacy route passes it the guard's figure), and refused with `413` once it passes it. A test through the real routes pins both, so an SDK upgrade that drops the limit fails the build. |
-| Sessions | Each session has its own MCP server; the tool definitions they register are built once per process and shared. At most 32 are kept: beyond that one whose session never initialized is closed first (the SDK builds a server for every sessionless POST before reading it, so a probe or a buggy client posting anything but `initialize` would otherwise close a live client), and otherwise the oldest, whose client gets `404` (Streamable HTTP) or sees its event stream end (legacy SSE) and initializes again. A limit that refused new sessions was rejected, because clients that exit without `DELETE` would lock the rest out for good. Any client that passes the guard can still close other clients' sessions by opening and initializing new ones. |
+| Sessions | Each session has its own MCP server; the tool definitions they register are built once per process and shared. At most 32 are kept: beyond that one whose session never initialized is closed first (the SDK builds a server for every sessionless POST before reading it, so a probe or a buggy client posting anything but `initialize` would otherwise close a live client), and otherwise the least recently used, whose client gets `404` (Streamable HTTP) or sees its event stream end (legacy SSE) and initializes again. A session with a request in progress is passed over unless all have one; an open event stream alone does not count as one. Only requests that passed the guard count as use. Legacy streams carry a comment line every 30 seconds, so a client that closed its connection is noticed and its server released; one whose network vanished is noticed only when TCP gives up on the write. A limit that refused new sessions was rejected, because clients that exit without `DELETE` would lock the rest out for good. Any client that passes the guard can still close other clients' sessions by opening and initializing new ones. |
 | SDK guard | The SDK's built-in DNS-rebinding plugin is disabled because it only understands localhost binds, and it would answer `403` to an origin in `INSIGHTVM_HTTP_ALLOWED_ORIGINS`; the guard above runs before both the Streamable HTTP (`/mcp`) and legacy SSE (`/sse`) routes. A test through the real routes shows an allow-listed origin reaching a session on both, and an unlisted one refused. |
 
 ### Resource limits
@@ -156,9 +169,13 @@ Two tiers, because they defend different things:
 * Every truncation notice is server-authored — it interpolates only integers, fixed setting and tool names, and the
   trimmed array's key reduced to letters, digits, `_` and `-` — and is emitted **outside** the untrusted-data fence, so
   API content can never forge one. It names the real reason for a cut (not JSON, too large to parse, cut off at the
-  wire cap, or nested too deeply to parse or re-encode). A cut never splits a surrogate pair.
+  wire cap, nested too deeply to parse or re-encode, or without an array whose trimming would make it fit). A cut never splits a surrogate pair.
 * Binary payloads are inlined only up to 4 KiB of base64; anything larger goes to a file (below).
-* All per-request work is bounded by `INSIGHTVM_TIMEOUT_MS`.
+* Every API request is bounded by `INSIGHTVM_TIMEOUT_MS`. Rendering the response happens after that and is not timed;
+  it is bounded by the response cap instead, and reducing HTML takes time proportional to its length even when the
+  markup is never closed.
+* A write is never sent again after its connection drops, because the server may already have acted on it. Reads,
+  including the search POSTs, are.
 
 ### Spooled results
 
@@ -180,8 +197,10 @@ the same store. Both are removed by `INSIGHTVM_DISABLE_EXPORT=1`, and the export
 4. A `normalize().startsWith(directory)` post-condition proves containment anyway.
 
 The directory is created lazily and carries a `README.txt` warning — the only artefact that reaches someone who finds it
-later without having seen the tool's summary. Files are swept after `INSIGHTVM_SPOOL_RETENTION_HOURS`, and only files
-carrying this server's own prefix and suffixes are ever swept.
+later without having seen the tool's summary. Files older than `INSIGHTVM_SPOOL_RETENTION_HOURS` are swept at
+startup, when an export starts, when a binary payload arrives, and hourly in `--http` mode; an idle stdio server
+sweeps nothing until one of those happens, and `0` never sweeps. Only files carrying this server's own prefix and
+suffixes are ever swept, and never one that an export in the same process is still using.
 
 **Permissions.** A spool directory the server creates is *born* private, so there is no moment at which it, or a file
 in it, is open to another account:
@@ -218,12 +237,18 @@ response body, so no request target is ever attacker-controlled.
 
 Runs are bounded by pages, records, bytes and wall-clock. After the first page, a page starts only if the slowest page
 so far fits in the time left, and is abandoned when the budget runs out, so a run ends before a client's tool timeout
-with its summary and an exact resume point. The volume must have 256 MiB free before the first API call is spent; the
+with its summary and an exact resume point. A page whose write fails is cut back out of the file (the status says so if
+it cannot be), and a cancelled call still leaves its manifest. A page that comes back empty where the API's own count
+puts records makes the run INCOMPLETE: it is the resume point if nothing was written after it, and is named in a note
+otherwise. The one inexact resume point is after a page nested too
+deeply to parse: it is labelled as leaving that page's records out. The volume must have 256 MiB
+free before the first API call is spent; the
 byte cap is lowered to what lies above that reserve, and free space is read again every 10 pages. Blocking file writes
 run on the I/O dispatcher, not on the threads the SDK shares between sessions. The API text the summary quotes (the
 sample records, and at most the first 500 characters of an API error body) sits inside the untrusted-data fence,
 neutralised like any tool result; the error body never goes into the status line or the manifest. The resume hint
-echoes the continuation cursor only as an allow-listed token.
+echoes the continuation cursor only when it passes an allow-list unchanged; otherwise it points to the manifest, which
+holds the exact value.
 
 ### Self-update
 
@@ -250,8 +275,9 @@ as the server exits. That rewrite is guarded:
   lazily. Every server holds a shared lock on `<jar>.running` for as long as it runs, and the exiting server rewrites
   the JAR only if it can take that lock exclusively. While any other server is running from the JAR, the staged
   update is discarded and fetched again on a later start.
-* **Downgrades.** The installed JAR's SHA-256 is recorded when the update is staged. If the JAR has changed by the time
-  the server exits (another server installed a newer release meanwhile), the stale stage is discarded, not written.
+* **Downgrades.** The JAR's SHA-256 is recorded as the server starts, and an update only ever replaces that file. If the
+  JAR has changed by the time the update is installed, on any platform, nothing is downloaded or, after a download,
+  the copy is discarded. The same check runs again before a staged update is written as the server exits.
 * **Durability.** The backup and the new bytes are each forced to disk before the backup is deleted, so a power cut
   cannot leave neither a working JAR nor a backup.
 
@@ -263,6 +289,10 @@ and holds it open (which on Windows refuses another process's delete), so a sibl
 **Residual risk, stated plainly:** the digest comes from the same GitHub API response as the download URL, so a
 compromise of the GitHub repository or release would not be detected. Set `INSIGHTVM_DISABLE_AUTO_UPDATE=1` (or
 `--no-auto-update`) where that is unacceptable, or `INSIGHTVM_DISABLE_UPDATE_CHECK=1` to make no outbound call at all.
+
+Also residual: a client that kills the server during the in-place rewrite leaves a truncated JAR that cannot start, and so
+cannot repair itself. The complete previous JAR is then in `<jar>.bak`, already forced to disk, and the log names both
+files before the write begins. To recover, copy `<jar>.bak` over `<jar>`.
 
 Also residual: a server that starts during the brief in-place rewrite at another server's exit can read a half-written
 JAR and fail to start, or fail on a later class load. Only versioned install paths would close that window.

@@ -696,6 +696,11 @@ class CatalogGeneratorTest {
         }
     }
 
+    /** Every route of `CatalogLoader.ADMIN_OPS`, as a spec's paths. */
+    private val adminPaths = buildJsonObject {
+        putJsonObject("/api/3/administration/commands") { put("post", operation("executeCommand")) }
+    }
+
     @Test
     fun `build rules - the routes that return or set an authentication secret are sensitive`() {
         val paths = JsonObject(
@@ -993,7 +998,7 @@ class CatalogGeneratorTest {
             val e = assertFailsWith<CatalogGenerator.CatalogGenerationException> { CatalogGenerator.generate(dir) }
             assertContains(e.message!!, "specs/insightvm-console-v3.json has no search-criteria reference")
 
-            write(spec(JsonObject(criteriaPaths + secretPaths), criteriaSchemas(), criteriaIntro))
+            write(spec(JsonObject(criteriaPaths + secretPaths + adminPaths), criteriaSchemas(), criteriaIntro))
             val generated = CatalogGenerator.generate(dir)
             assertEquals(CatalogGenerator.OUTPUTS, generated.keys.toList())
             val reference = SearchCriteria.parse(generated.getValue(CatalogGenerator.SEARCH_CRITERIA_FILE))
@@ -1029,6 +1034,24 @@ class CatalogGeneratorTest {
             assertContains(e.message!!, "PUT /api/3/users/{id}/password")
             assertContains(e.message!!, "SENSITIVE_OPS")
             assertFalse(e.message!!.contains("2FA"), "only the missing route is named: ${e.message}")
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    /** The same for the admin gate: a renamed command route would be registered by default. */
+    @Test
+    fun `generate fails when the specification lacks the route the admin gate names`() {
+        val dir = createTempDirectory("admin-specs")
+        try {
+            val cloud = spec(buildJsonObject { putJsonObject("/y") { putJsonObject("get") { put("operationId", "getY") } } })
+            Files.writeString(dir.resolve("insightvm-cloud-v4.json"), Json.encodeToString(JsonObject.serializer(), cloud))
+            val renamed = buildJsonObject { putJsonObject("/api/3/administration/console") { put("post", operation("executeCommand")) } }
+            val console = spec(JsonObject(criteriaPaths + secretPaths + renamed), criteriaSchemas(), criteriaIntro)
+            Files.writeString(dir.resolve("insightvm-console-v3.json"), Json.encodeToString(JsonObject.serializer(), console))
+            val e = assertFailsWith<CatalogGenerator.CatalogGenerationException> { CatalogGenerator.generate(dir) }
+            assertContains(e.message!!, "POST /api/3/administration/commands")
+            assertContains(e.message!!, "ADMIN_OPS")
         } finally {
             dir.toFile().deleteRecursively()
         }
