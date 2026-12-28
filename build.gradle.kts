@@ -55,6 +55,9 @@ kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_21
         javaParameters = true
+        // jvmTarget sets only the bytecode level. Without this the code compiles against whatever JDK runs
+        // the build, so a call to a newer API would pass here and fail on a user's Java 21.
+        freeCompilerArgs.add("-Xjdk-release=21")
     }
 }
 
@@ -171,9 +174,11 @@ tasks.jar {
 }
 
 tasks.shadowJar {
-    // `./gradlew shadowJar` (the documented build command) does not run `check`, so the
+    // `./gradlew shadowJar` (the quick development build) does not run `check`, so the
     // release artifact itself has to depend on the version check.
     dependsOn(verifyServerVersion)
+    // Ordering only, so `shadowJar` alone stays fast: when both run, a failed check leaves no new JAR.
+    mustRunAfter(tasks.check)
     archiveBaseName.set("rapid7-insightvm-mcp")
     archiveClassifier.set("all")
     archiveVersion.set(project.version.toString())
@@ -182,4 +187,12 @@ tasks.shadowJar {
         // JNA (pulled in by kotlinx-io/ktor) loads native code; JDK 24+ warns unless the launcher jar opts in.
         attributes("Enable-Native-Access" to "ALL-UNNAMED")
     }
+}
+
+// The way to build a release. `shadowJar` alone skips the tests, the coverage gate and the catalog
+// checks, so a JAR built with it can be broken in ways only `check` reports.
+tasks.register("releaseJar") {
+    group = "build"
+    description = "Builds the runnable JAR for a release, after every check has passed."
+    dependsOn(tasks.check, tasks.shadowJar)
 }
