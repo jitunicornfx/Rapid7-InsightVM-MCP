@@ -68,7 +68,7 @@ See [`.env.example`](.env.example) for a template.
 ./gradlew clean releaseJar
 ```
 
-The runnable JAR is **`build/libs/rapid7-insightvm-mcp-0.3.1-all.jar`** (≈20 MB, all dependencies bundled). The
+The runnable JAR is **`build/libs/rapid7-insightvm-mcp-0.4.0-all.jar`** (≈20 MB, all dependencies bundled). The
 `-thin.jar` next to it contains only this project's classes and cannot be run (`no main manifest attribute`).
 `releaseJar` is the way to build a release: it runs `check`, then `shadowJar`. `check` runs the tests, enforces 90 % line
 coverage and, where `specs/` is present, verifies the catalog matches it. `./gradlew shadowJar` alone builds the same
@@ -85,10 +85,10 @@ the new ones and review the diff. Use an empty Gradle home, because files alread
 
 ```bash
 # stdio (default) — for desktop clients
-java -jar build/libs/rapid7-insightvm-mcp-0.3.1-all.jar --stdio
+java -jar build/libs/rapid7-insightvm-mcp-0.4.0-all.jar --stdio
 
 # Streamable HTTP (/mcp) + legacy SSE (/sse), default 127.0.0.1:3072
-java -jar build/libs/rapid7-insightvm-mcp-0.3.1-all.jar --http --host 127.0.0.1 --port 3072
+java -jar build/libs/rapid7-insightvm-mcp-0.4.0-all.jar --http --host 127.0.0.1 --port 3072
 ```
 
 | Switch | Purpose |
@@ -115,7 +115,7 @@ that names only tools behind a closed gate (`execute_command`, the secret tools)
   "mcpServers": {
     "insightvm": {
       "command": "java",
-      "args": ["-jar", "C:\\tools\\rapid7-insightvm-mcp-0.3.1-all.jar", "--stdio"],
+      "args": ["-jar", "C:\\tools\\rapid7-insightvm-mcp-0.4.0-all.jar", "--stdio"],
       "env": {
         "INSIGHTVM_CONSOLE_URL": "https://console.corp.example:3780",
         "INSIGHTVM_CONSOLE_USERNAME": "mcp-readonly",
